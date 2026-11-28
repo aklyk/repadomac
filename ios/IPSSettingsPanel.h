@@ -24,6 +24,7 @@
 - (id)initWithHost:(NSString *)host;
 
 - (void)presentInView:(UIView *)parent;
+- (void)presentInView:(UIView *)parent edgeHandle:(BOOL)edgeHandle;
 - (void)open;
 - (void)close;
 - (void)toggle;

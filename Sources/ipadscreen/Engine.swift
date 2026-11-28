@@ -224,6 +224,10 @@ final class Engine {
         h264?.setTouchEnabled(Settings.shared.touchEnabled)
     }
 
+    func applyClipboardSync() {
+        h264?.refreshClipboardSync()
+    }
+
     func forgetH264Pairing() {
         if let h264 { h264.forgetPairedDevices() } else { Settings.shared.forgetH264Devices() }
         state?.h264Paired = false

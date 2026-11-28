@@ -1,0 +1,264 @@
+#import "RemoteOverlay.h"
+#import <QuartzCore/QuartzCore.h>
+
+@implementation IPSRemoteKeyboard
+@synthesize delegate = _delegate;
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { return NO; }
+- (BOOL)hasText { return YES; }
+- (UITextAutocapitalizationType)autocapitalizationType { return UITextAutocapitalizationTypeNone; }
+- (UITextAutocorrectionType)autocorrectionType { return UITextAutocorrectionTypeNo; }
+- (UITextSpellCheckingType)spellCheckingType { return UITextSpellCheckingTypeNo; }
+- (void)insertText:(NSString *)text { [_delegate remoteKeyboardInserted:text]; }
+- (void)deleteBackward { [_delegate remoteKeyPressed:IPSKeyBackspace]; }
+@end
+
+@implementation IPSRemoteKeys {
+    UIButton *_modifierButtons[4];
+}
+@synthesize delegate = _delegate;
+@synthesize modifiers = _modifiers;
+
+- (id)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
+    self.layer.cornerRadius = 10;
+    self.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+                            UIViewAutoresizingFlexibleTopMargin;
+    NSArray *labels = @[@"⌘", @"⌥", @"⌃", @"⇧", @"Esc", @"Tab", @"←", @"↑", @"↓", @"→"];
+    NSArray *names = @[@"Command", @"Option", @"Control", @"Shift", @"Escape", @"Tab",
+                       @"Left arrow", @"Up arrow", @"Down arrow", @"Right arrow"];
+    const uint8_t keys[] = {IPSKeyEscape, IPSKeyTab, IPSKeyLeft, IPSKeyUp, IPSKeyDown, IPSKeyRight};
+    CGFloat step = (frame.size.width - 16) / labels.count;
+    for (NSUInteger i = 0; i < labels.count; i++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.frame = CGRectMake(8 + i * step + 2, 6, step - 4, frame.size.height - 12);
+        button.layer.cornerRadius = 5;
+        button.titleLabel.font = [UIFont boldSystemFontOfSize:i < 4 ? 20 : 15];
+        button.accessibilityLabel = [names objectAtIndex:i];
+        [button setTitle:[labels objectAtIndex:i] forState:UIControlStateNormal];
+        [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        if (i < 4) {
+            _modifierButtons[i] = button;
+            button.tag = i;
+            [button addTarget:self action:@selector(toggleModifier:) forControlEvents:UIControlEventTouchUpInside];
+        } else {
+            button.tag = keys[i - 4];
+            button.backgroundColor = [UIColor colorWithWhite:1 alpha:0.15];
+            [button addTarget:self action:@selector(sendKey:) forControlEvents:UIControlEventTouchUpInside];
+        }
+        [self addSubview:button];
+    }
+    [self updateModifiers];
+    return self;
+}
+
+- (void)toggleModifier:(UIButton *)sender {
+    _modifiers ^= 1 << sender.tag;
+    [self updateModifiers];
+}
+
+- (void)resetModifiers {
+    _modifiers = 0;
+    [self updateModifiers];
+}
+
+- (void)updateModifiers {
+    for (NSUInteger i = 0; i < 4; i++) {
+        BOOL selected = (_modifiers & (1 << i)) != 0;
+        UIButton *button = _modifierButtons[i];
+        button.selected = selected;
+        button.backgroundColor = selected ? [UIColor colorWithRed:0.16 green:0.46 blue:0.8 alpha:1] :
+            [UIColor colorWithWhite:1 alpha:0.15];
+        button.accessibilityTraits = UIAccessibilityTraitButton | (selected ? UIAccessibilityTraitSelected : 0);
+    }
+}
+
+- (void)sendKey:(UIButton *)sender {
+    [_delegate remoteKeyPressed:(uint8_t)sender.tag];
+}
+@end
+
+static const CGFloat WheelRadius = 113.0;
+static const CGFloat WheelInnerRadius = 51.0;
+static const CGFloat WheelOuterRadius = 149.0;
+static const CGFloat EdgeWidth = 20.0;
+
+static CGPoint wheelPoint(CGPoint center, CGFloat distance, CGFloat angle) {
+    return CGPointMake(center.x - distance * cos(angle), center.y + distance * sin(angle));
+}
+
+static void line(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y2) {
+    CGContextMoveToPoint(ctx, x1, y1);
+    CGContextAddLineToPoint(ctx, x2, y2);
+}
+
+static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconnected) {
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, point.x, point.y);
+    CGContextSetLineWidth(ctx, 2);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor whiteColor].CGColor);
+    switch (index) {
+        case IPSRemoteMenuKeyboard: {
+            CGContextAddRect(ctx, CGRectMake(-13, -8, 26, 16));
+            for (int row = 0; row < 2; row++)
+                for (int key = -8; key <= 8; key += 4)
+                    line(ctx, key, -4 + row * 4, key + 1, -4 + row * 4);
+            line(ctx, -6, 4, 6, 4);
+            break;
+        }
+        case IPSRemoteMenuKeys:
+            CGContextAddRect(ctx, CGRectMake(-12, -5, 9, 10));
+            CGContextAddRect(ctx, CGRectMake(3, -5, 9, 10));
+            line(ctx, -1, -10, 1, -10);
+            line(ctx, -1, 10, 1, 10);
+            break;
+        case IPSRemoteMenuSettings: {
+            for (int i = 0; i < 32; i++) {
+                CGFloat angle = i * M_PI / 16;
+                CGFloat radius = i % 4 == 0 || i % 4 == 3 ? 9 : 12;
+                CGFloat x = radius * cos(angle), y = radius * sin(angle);
+                if (i == 0) CGContextMoveToPoint(ctx, x, y);
+                else CGContextAddLineToPoint(ctx, x, y);
+            }
+            CGContextClosePath(ctx);
+            CGContextAddEllipseInRect(ctx, CGRectMake(-4, -4, 8, 8));
+            break;
+        }
+        case IPSRemoteMenuDisconnect:
+            if (disconnected) { // Connect
+                line(ctx, -4, -8, 5, 0);
+                line(ctx, 5, 0, -4, 8);
+                line(ctx, -12, 0, 5, 0);
+                break;
+            }
+            CGContextMoveToPoint(ctx, 7, -7);
+            CGContextAddArc(ctx, 0, 1, 10, -M_PI / 4, 5 * M_PI / 4, 0);
+            line(ctx, 0, -11, 0, 0);
+            break;
+    }
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
+@interface IPSWheelDrawing : UIView
+@property (nonatomic) CGPoint anchor;
+@property (nonatomic) NSInteger selection;
+@property (nonatomic) BOOL disconnected;
+@end
+
+@implementation IPSWheelDrawing
+@synthesize anchor = _anchor, selection = _selection, disconnected = _disconnected;
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    for (NSUInteger i = 0; i < 4; i++) {
+        CGFloat start = (-2.0 + i) * M_PI / 4 + 0.014;
+        CGFloat end = (-1.0 + i) * M_PI / 4 - 0.014;
+        CGPoint outside = wheelPoint(_anchor, WheelOuterRadius, start);
+        CGContextMoveToPoint(ctx, outside.x, outside.y);
+        CGContextAddArc(ctx, _anchor.x, _anchor.y, WheelOuterRadius, M_PI - start, M_PI - end, 1);
+        CGPoint inside = wheelPoint(_anchor, WheelInnerRadius, end);
+        CGContextAddLineToPoint(ctx, inside.x, inside.y);
+        CGContextAddArc(ctx, _anchor.x, _anchor.y, WheelInnerRadius, M_PI - end, M_PI - start, 0);
+        CGContextClosePath(ctx);
+        UIColor *fill = i == (NSUInteger)_selection ? [UIColor colorWithRed:0.15 green:0.42 blue:0.78 alpha:0.98] :
+            [UIColor colorWithWhite:0.1 alpha:0.92];
+        CGContextSetFillColorWithColor(ctx, fill.CGColor);
+        CGContextFillPath(ctx);
+        icon(ctx, wheelPoint(_anchor, WheelRadius, (start + end) / 2), i, _disconnected);
+    }
+    CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0.1 alpha:0.9].CGColor);
+    CGContextFillEllipseInRect(ctx, CGRectMake(_anchor.x - 23, _anchor.y - 23, 46, 46));
+}
+@end
+
+@implementation IPSRemoteMenu {
+    IPSWheelDrawing *_wheel;
+    UITouch *_touch;
+    CGPoint _start;
+    CGPoint _anchor;
+    BOOL _open;
+}
+@synthesize delegate = _delegate;
+@synthesize disconnected = _disconnected;
+@synthesize keyboardTop = _keyboardTop;
+
+- (id)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.multipleTouchEnabled = YES;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _wheel = [[[IPSWheelDrawing alloc] initWithFrame:CGRectZero] autorelease];
+    _wheel.backgroundColor = [UIColor clearColor];
+    _wheel.alpha = 0;
+    _wheel.opaque = NO;
+    _wheel.userInteractionEnabled = NO;
+    [self addSubview:_wheel];
+    return self;
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    // Keep clear of the iPad's top-edge system gesture.
+    return CGRectContainsPoint(CGRectMake(self.bounds.size.width - EdgeWidth, 22, EdgeWidth,
+                                           self.bounds.size.height - 22), point);
+}
+
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (_touch || touches.count != 1) { [self closeWheel]; _touch = nil; return; }
+    _touch = [touches anyObject];
+    _start = [_touch locationInView:self];
+}
+
+- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (!_touch || ![touches containsObject:_touch]) return;
+    CGPoint point = [_touch locationInView:self];
+    if (!_open && _start.x - point.x > 14) {
+        CGFloat halfHeight = WheelOuterRadius + 5;
+        CGFloat bottom = self.keyboardTop > 0 ? self.keyboardTop : self.bounds.size.height;
+        CGFloat y = MAX(halfHeight, MIN(bottom - halfHeight, _start.y));
+        _anchor = CGPointMake(self.bounds.size.width - 4, y);
+        _wheel.frame = CGRectMake(_anchor.x - halfHeight, y - halfHeight, halfHeight + 4, 2 * halfHeight);
+        _wheel.anchor = CGPointMake(halfHeight, halfHeight);
+        _wheel.disconnected = self.disconnected;
+        _wheel.selection = -1;
+        _open = YES;
+        [_wheel setNeedsDisplay];
+        [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{ _wheel.alpha = 1; } completion:nil];
+    }
+    if (_open) {
+        NSInteger selection = [self selectionAt:point];
+        if (selection != _wheel.selection) {
+            _wheel.selection = selection;
+            [_wheel setNeedsDisplay];
+        }
+    }
+}
+
+- (NSInteger)selectionAt:(CGPoint)point {
+    CGFloat dx = _anchor.x - point.x, dy = point.y - _anchor.y;
+    if (dx < 20 || hypot(dx, dy) < WheelInnerRadius) return -1;
+    return MIN(3, MAX(0, (NSInteger)floor((atan2(dy, dx) + M_PI_2) / (M_PI / 4))));
+}
+
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (!_touch || ![touches containsObject:_touch]) return;
+    NSInteger selection = _open ? [self selectionAt:[_touch locationInView:self]] : -1;
+    _touch = nil;
+    [self closeWheel];
+    if (selection >= 0) [_delegate remoteMenuSelected:(IPSRemoteMenuAction)selection];
+}
+
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    _touch = nil;
+    [self closeWheel];
+}
+
+- (void)closeWheel {
+    if (!_open) return;
+    _open = NO;
+    [UIView animateWithDuration:0.10 delay:0 options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ _wheel.alpha = 0; } completion:nil];
+}
+@end

@@ -66,6 +66,9 @@ final class AppState: ObservableObject {
     @Published var touchEnabled: Bool {
         didSet { Settings.shared.touchEnabled = touchEnabled; onTouchChanged?() }
     }
+    @Published var clipboardSyncEnabled: Bool {
+        didSet { Settings.shared.clipboardSyncEnabled = clipboardSyncEnabled; onClipboardSyncChanged?() }
+    }
     @Published var autoQuality: Bool {
         didSet { Settings.shared.autoQuality = autoQuality; onSettingsChanged?() }
     }
@@ -102,6 +105,7 @@ final class AppState: ObservableObject {
     var onCodecChanged: (() -> Void)?
     var onBitrateChanged: (() -> Void)?
     var onTouchChanged: (() -> Void)?
+    var onClipboardSyncChanged: (() -> Void)?
     var onForgetWiFi: (() -> Void)?
 
     init() {
@@ -113,6 +117,7 @@ final class AppState: ObservableObject {
         usbBitrateKbps = s.usbBitrateKbps
         wifiBitrateKbps = s.wifiBitrateKbps
         touchEnabled = s.touchEnabled
+        clipboardSyncEnabled = s.clipboardSyncEnabled
         autoQuality = s.autoQuality
         manualQuality = s.quality
         scale = s.scale

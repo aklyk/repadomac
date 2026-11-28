@@ -440,8 +440,8 @@ the iPad screen.
 **USB first** is the default. It connects over the cable when available and
 uses paired Wi-Fi when the cable is unavailable. **Wi-Fi** keeps the app on
 the network even while the cable is attached. Change the mode in the Mac
-window, in its menu bar panel, or in the panel at the right edge of the iPad
-screen. The panel also accepts a Mac address if Bonjour discovery fails.
+window, in its menu bar panel, or in the iPad settings. The iPad settings
+also accept a Mac address if Bonjour discovery fails.
 
 - The Mac window reports the active transport, drawn FPS and decode time.
   USB and Wi-Fi have independent H.264 limits of 15, 24, 30, 45, or 60 FPS.
@@ -452,9 +452,26 @@ screen. The panel also accepts a Mac address if Bonjour discovery fails.
   Each is an average encoder target and can be adjusted while streaming.
   Saved slider values from 0.2.1 use the closest preset. The Mac bitrate
   controls work with the 0.2.0 iPad client.
-- On iPad, tap the right edge to see FPS, connection status and Mac address.
-  Tap, double-tap, drag, scroll with two fingers, long-press for right click
-  or pinch for Command-scroll.
+- Swipe inward from the iPad's right edge, slide to a radial menu action
+  and lift to select it. Lift near the centre to close the menu. The four
+  actions toggle the keyboard, toggle the extra keys, open iPad settings
+  and disconnect or reconnect. The settings include live diagnostics.
+- A tap on an editable Mac field opens the iPad's native keyboard when
+  the host can identify the field through Accessibility. The extra keys
+  work with the keyboard open or closed. The panel closes when you hide
+  an open keyboard and can be reopened via the radial menu. Tap a modifier
+  to latch it, then tap a key or type. Tap the modifier again to release it.
+- One finger taps, double-taps and drags. A long press or a two-finger
+  tap right-clicks. Two fingers pan to scroll or pinch for Command-scroll.
+  Three fingers swipe up for Mission Control, down for Launchpad on
+  macOS versions that include it, or sideways to switch Spaces. Spread
+  four fingers to show the Mac desktop.
+- Text copied during a connected session syncs automatically in both
+  directions. Disable it with **Sync text clipboard** in the Mac window
+  or menu. Changes to plain text up to 128 KiB transfer over the active
+  cable or authenticated Wi-Fi connection. iOS suspends the viewer in
+  the background. A copy from another iPad app syncs on return when the
+  viewer has tracked the prior clipboard change count.
 - Select **JPEG / Safari** in the Mac window to use the original JPEG
   client or Safari. For the H.264 and touch features, select **H.264**.
 - Wi-Fi H.264 and touch records are encrypted and authenticated with keys
@@ -463,7 +480,7 @@ screen. The panel also accepts a Mac address if Bonjour discovery fails.
   invalidates Wi-Fi pairing. To pair again, switch to USB first and connect
   the cable.
 
-### Build and install 0.2
+### Build and install
 
 - Run `./package.sh --adhoc --native` and copy `build/iPadScreen.app` to
   Applications as **iPadScreen H.264.app**. Omit `--native` for a universal

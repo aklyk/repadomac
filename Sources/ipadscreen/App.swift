@@ -255,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         state.onBitrateChanged = { [weak self] in self?.engine.applyBitrate() }
         state.onTouchChanged = { [weak self] in self?.engine.applyTouchInput() }
+        state.onClipboardSyncChanged = { [weak self] in self?.engine.applyClipboardSync() }
         state.onForgetWiFi = { [weak self] in self?.engine.forgetH264Pairing() }
         state.onRegenerateCode = { [weak self] in
             self?.engine.regeneratePairingCode()

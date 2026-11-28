@@ -18,18 +18,27 @@ final class MouseInput {
         if down { post(.leftMouseUp); down = false }
     }
 
+    func point(for data: Data) -> CGPoint? {
+        guard data.count == 4, CGDisplayIsActive(displayID) != 0 else { return nil }
+        let bytes = Array(data)
+        return location(x: UInt16(bytes[0]) << 8 | UInt16(bytes[1]),
+                        y: UInt16(bytes[2]) << 8 | UInt16(bytes[3]), bounds: CGDisplayBounds(displayID))
+    }
+
+    private func location(x: UInt16, y: UInt16, bounds: CGRect) -> CGPoint {
+        CGPoint(x: bounds.minX + Double(x) / 65535 * max(0, bounds.width - 1),
+                y: bounds.minY + Double(y) / 65535 * max(0, bounds.height - 1))
+    }
+
     func handle(_ type: UInt8, _ data: Data) {
         guard enabled, CGDisplayIsActive(displayID) != 0 else { releaseButton(); return }
         let bounds = CGDisplayBounds(displayID)
         let bytes = Array(data)
         func word(_ i: Int) -> UInt16 { UInt16(bytes[i]) << 8 | UInt16(bytes[i + 1]) }
-        func location(_ i: Int) -> CGPoint {
-            CGPoint(x: bounds.minX + Double(word(i)) / 65535 * max(0, bounds.width - 1),
-                    y: bounds.minY + Double(word(i + 2)) / 65535 * max(0, bounds.height - 1))
-        }
+        func point(_ i: Int) -> CGPoint { location(x: word(i), y: word(i + 2), bounds: bounds) }
         switch type {
         case 0x54 where bytes.count == 5:
-            let point = location(1)
+            let point = point(1)
             switch bytes[0] {
             case 0:
                 releaseButton()
@@ -52,15 +61,15 @@ final class MouseInput {
             }
         case 0x52 where bytes.count == 4:
             releaseButton()
-            at = location(0)
+            at = point(0)
             post(.mouseMoved)
             post(.rightMouseDown, button: .right)
             post(.rightMouseUp, button: .right)
         case 0x57 where bytes.count == 8:
-            at = location(4)
+            at = point(4)
             scroll(Int32(Int16(bitPattern: word(2))), Int32(Int16(bitPattern: word(0))))
         case 0x5a where bytes.count == 6:
-            at = location(2)
+            at = point(2)
             scroll(Int32(Int16(bitPattern: word(0))), 0, flags: .maskCommand)
         default: break
         }

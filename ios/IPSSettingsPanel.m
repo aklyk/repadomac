@@ -49,13 +49,17 @@ static const NSTimeInterval kSlideDuration = 0.28;
 #pragma mark - Setup
 
 - (void)presentInView:(UIView *)parent {
+    [self presentInView:parent edgeHandle:YES];
+}
+
+- (void)presentInView:(UIView *)parent edgeHandle:(BOOL)edgeHandle {
     self.frame = parent.bounds;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [parent addSubview:self];
 
     [self buildDimmer];
     [self buildSheet];
-    [self buildHandle];
+    if (edgeHandle) [self buildHandle];
 }
 
 - (void)buildDimmer {

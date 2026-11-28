@@ -317,6 +317,8 @@ struct TouchControl: View {
         VStack(alignment: .leading, spacing: 4) {
             Toggle("Control Mac from iPad", isOn: $state.touchEnabled)
                 .font(.system(size: 11))
+            Toggle("Sync text clipboard", isOn: $state.clipboardSyncEnabled)
+                .font(.system(size: 11))
             if state.touchEnabled && !AXIsProcessTrusted() {
                 Button("Allow Accessibility…") {
                     let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary

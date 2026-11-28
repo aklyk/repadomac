@@ -11,6 +11,7 @@ final class H264Transport {
         var channel: H264Channel?
         var expectedProof: String?
         var ready = false
+        var remoteControls = false
 
         init(link: NWConnection, usb: Bool) { self.link = link; self.usb = usb }
     }
@@ -140,12 +141,14 @@ final class H264Transport {
     private func owns(_ peer: Peer) -> Bool { peers[ObjectIdentifier(peer.link)] === peer }
 
     private func receive(_ peer: Peer) {
-        peer.link.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self, weak peer] data, _, done, error in
+        peer.link.receive(minimumIncompleteLength: 1, maximumLength: peer.remoteControls ? 8192 : 1024) {
+            [weak self, weak peer] data, _, done, error in
             guard let self, let peer, self.owns(peer) else { return }
             if let data { peer.bytes.append(data) }
             while self.owns(peer) && peer.bytes.count >= 5 {
                 let size = Int(H264Wire.number(Data(peer.bytes.dropFirst().prefix(4))))
-                guard size <= 512 else { self.close(peer); return }
+                let limit = peer.remoteControls ? RemoteControlRecord.maxClipboardBytes + 64 : 512
+                guard size <= limit else { self.close(peer); return }
                 guard peer.bytes.count >= size + 5 else { break }
                 let type = peer.bytes[peer.bytes.startIndex]
                 let body = Data(peer.bytes.dropFirst(5).prefix(size))
@@ -165,6 +168,9 @@ final class H264Transport {
         else { decoded = type == 0x45 ? peer.channel?.open(body) : nil }
         guard let (kind, data) = decoded else { close(peer); return }
         peer.lastHeard = .now()
+        if kind == RemoteControlRecord.capabilities, data == Data([RemoteControlRecord.version]) {
+            peer.remoteControls = true
+        }
         if kind == 0x4d, data.count == 1, let mode = data.first, mode <= 1 {
             setUSBPreferred(mode == 0)
             onModeRequest?(mode == 0)

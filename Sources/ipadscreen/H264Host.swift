@@ -17,6 +17,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private let queue: DispatchQueue
     private let transport: H264Transport
     private let mouse: MouseInput
+    private let keyboard = RemoteKeyboard()
+    private let clipboard: RemoteClipboard
     private var capture: SCStream?
     private var encoder: VTCompressionSession?
     private var watchdog: DispatchSourceTimer?
@@ -30,6 +32,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var clientReady = false
     private var stopped = false
     private var touchEnabled: Bool
+    private var remoteControls = false
+    private var controlEpoch: UInt = 0
+    private var focusRevision: UInt = 0
     private var transportInUse: AppState.Connection?
     private var lastSequence: UInt32 = 0
     private var unacknowledged = [UInt32]()
@@ -55,6 +60,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     var onError: ((String) -> Void)?
     var onCaptureStopped: ((String) -> Void)?
 
+    @MainActor
     init(display: SCDisplay, scale: Double, fps: Int, wifiFPS: Int, usbPreferred: Bool, touchEnabled: Bool, device: String?) {
         self.display = display
         let clamped = min(scale, 1024.0 / Double(display.width), 768.0 / Double(display.height))
@@ -64,6 +70,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         self.wifiFPS = wifiFPS
         self.touchEnabled = touchEnabled
         mouse = MouseInput(displayID: display.displayID)
+        clipboard = RemoteClipboard()
         let queue = DispatchQueue(label: "ipadscreen.h264", qos: .userInteractive)
         self.queue = queue
         transport = H264Transport(queue: queue, usbPreferred: usbPreferred, device: device)
@@ -125,8 +132,15 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { [weak self] in
             guard let self else { return }
             self.touchEnabled = enabled
-            if !enabled { self.mouse.releaseButton() }
+            if !enabled {
+                self.mouse.releaseButton()
+                self.invalidateFocusCheck()
+            }
         }
+    }
+
+    func refreshClipboardSync() {
+        queue.async { [weak self] in self?.announceRemoteControls() }
     }
 
     func forgetPairedDevices() {
@@ -310,6 +324,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         generation &+= 1
         clientReady = link != nil
         transportInUse = link
+        controlEpoch &+= 1
+        remoteControls = false
+        invalidateFocusCheck()
+        announceRemoteControls()
         wantsKeyframe = true
         inEncoder = 0
         lastConfig = nil
@@ -343,10 +361,75 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             decodeMS = decode
             Log.debug("iPad \(stats)")
         case 0x54, 0x52, 0x57, 0x5a:
-            if touchEnabled { mouse.handle(type, data) }
+            if touchEnabled {
+                if type == 0x52 || (type == 0x54 && data.first == 0) { invalidateFocusCheck() }
+                mouse.handle(type, data)
+            }
+        default:
+            controlInput(type, data)
+        }
+    }
+
+    private func announceRemoteControls() {
+        let enabled = remoteControls && Settings.shared.clipboardSyncEnabled
+        if remoteControls {
+            transport.send(RemoteControlRecord.capabilities, Data([RemoteControlRecord.version, enabled ? 1 : 0]))
+        }
+        let epoch = controlEpoch
+        DispatchQueue.main.async { [clipboard, weak self] in
+            clipboard.connect(enabled ? epoch : nil) { [weak self] data in
+                self?.queue.async { [weak self] in
+                    guard let self, self.controlEpoch == epoch, self.remoteControls,
+                          Settings.shared.clipboardSyncEnabled else { return }
+                    self.transport.send(RemoteControlRecord.clipboard, data)
+                }
+            }
+        }
+    }
+
+    private func controlInput(_ type: UInt8, _ data: Data) {
+        if type == RemoteControlRecord.capabilities, data == Data([RemoteControlRecord.version]) {
+            remoteControls = true
+            announceRemoteControls()
+            return
+        }
+        guard remoteControls else { return }
+        if type == RemoteControlRecord.clipboard {
+            guard Settings.shared.clipboardSyncEnabled else { return }
+            let epoch = controlEpoch
+            DispatchQueue.main.async { [clipboard] in clipboard.receive(data, epoch: epoch) }
+            return
+        }
+        guard touchEnabled else { return }
+        switch type {
+        case RemoteControlRecord.key:
+            keyboard.key(data)
+        case RemoteControlRecord.text:
+            keyboard.text(data)
+        case RemoteControlRecord.gesture:
+            guard data.count == 5, let action = data.first, action <= 4,
+                  let location = mouse.point(for: data.suffix(4)) else { return }
+            invalidateFocusCheck()
+            keyboard.gesture(data, at: location)
+        case RemoteControlRecord.focus:
+            guard data.count == 8, let location = mouse.point(for: data.suffix(4)) else { return }
+            let request = Data(data.prefix(4))
+            focusRevision &+= 1
+            let revision = focusRevision
+            keyboard.checkFocus(at: location) { [weak self] in
+                self?.queue.async { [weak self] in
+                    guard let self, self.focusRevision == revision, self.remoteControls, self.touchEnabled else { return }
+                    self.transport.send(RemoteControlRecord.focus, request)
+                }
+            }
         default:
             break
         }
+    }
+
+    private func invalidateFocusCheck() {
+        focusRevision &+= 1
+        keyboard.cancelFocusCheck()
     }
 
     private func tick() {
