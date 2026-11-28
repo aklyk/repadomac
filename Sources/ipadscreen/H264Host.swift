@@ -1,0 +1,330 @@
+import AppKit
+import CoreMedia
+import CoreVideo
+import ScreenCaptureKit
+import VideoToolbox
+
+struct H264HostError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
+    let width: Int
+    let height: Int
+
+    private let display: SCDisplay
+    private let queue: DispatchQueue
+    private let transport: H264Transport
+    private let mouse: MouseInput
+    private var capture: SCStream?
+    private var encoder: VTCompressionSession?
+    private var watchdog: DispatchSourceTimer?
+    private var generation: UInt = 1
+    private var targetFPS: Int
+    private var wifiFPS: Int
+    private var nextPictureTime = -Double.infinity
+    private var clientReady = false
+    private var stopped = false
+    private var touchEnabled: Bool
+    private var transportInUse: AppState.Connection?
+    private var lastSequence: UInt32 = 0
+    private var unacknowledged = [UInt32]()
+    private var inEncoder = 0
+    private var wantsKeyframe = true
+    private var lastConfig: Data?
+    private var captured = 0
+    private var encoded = 0
+    private var throttled = 0
+    private var sentBytes = 0
+    private var heartbeats = 0
+    private var receiptMS: [Double] = []
+    private var sentAt: [UInt32: DispatchTime] = [:]
+    private var drawnFPS: Double = 0
+    private var decodeMS: Double = 0
+    private var outstandingLimit: Int { transportInUse == .wifi ? 7 : 6 }
+    private var captureFPS: Int { max(targetFPS, wifiFPS) }
+    private var linkFPS: Int { transportInUse == .wifi ? wifiFPS : targetFPS }
+
+    var onLink: ((AppState.Connection?) -> Void)?
+    var onModeRequest: ((Bool) -> Void)?
+    var onStats: ((Double, Double, Double) -> Void)?
+    var onError: ((String) -> Void)?
+    var onCaptureStopped: ((String) -> Void)?
+
+    init(display: SCDisplay, scale: Double, fps: Int, wifiFPS: Int, usbPreferred: Bool, touchEnabled: Bool, device: String?) {
+        self.display = display
+        let clamped = min(scale, 1024.0 / Double(display.width), 768.0 / Double(display.height))
+        width = max(2, evenDimension(Double(display.width) * clamped))
+        height = max(2, evenDimension(Double(display.height) * clamped))
+        targetFPS = fps
+        self.wifiFPS = wifiFPS
+        self.touchEnabled = touchEnabled
+        mouse = MouseInput(displayID: display.displayID)
+        let queue = DispatchQueue(label: "ipadscreen.h264", qos: .userInteractive)
+        self.queue = queue
+        transport = H264Transport(queue: queue, usbPreferred: usbPreferred, device: device)
+        super.init()
+        transport.onLink = { [weak self] in self?.linkChanged($0) }
+        transport.onControl = { [weak self] in self?.control($0, $1) }
+        transport.onModeRequest = { [weak self] in self?.onModeRequest?($0) }
+        transport.onError = { [weak self] in self?.onError?($0) }
+    }
+
+    func start() async throws {
+        try makeEncoder()
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let capture = SCStream(filter: filter, configuration: configuration(fps: captureFPS), delegate: self)
+        self.capture = capture
+        do {
+            try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            try await capture.startCapture()
+            try queue.sync { try transport.start() }
+        } catch {
+            await stop()
+            throw error
+        }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 1, repeating: .seconds(1))
+        timer.setEventHandler { [weak self] in self?.tick() }
+        watchdog = timer
+        timer.resume()
+        Log.info("H.264 capture \(width)×\(height) @ \(targetFPS) fps")
+    }
+
+    func stop() async {
+        stopTransport()
+        try? await capture?.stopCapture()
+        capture = nil
+        queue.sync {
+            if let encoder { VTCompressionSessionInvalidate(encoder) }
+            encoder = nil
+        }
+    }
+
+    func stopTransport() {
+        queue.sync {
+            guard !stopped else { return }
+            stopped = true
+            watchdog?.cancel()
+            transport.stop()
+        }
+    }
+
+    func setUSBPreferred(_ preferred: Bool) {
+        queue.async { [weak self] in self?.transport.setUSBPreferred(preferred) }
+    }
+
+    func setTouchEnabled(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.touchEnabled = enabled
+            if !enabled { self.mouse.releaseButton() }
+        }
+    }
+
+    func forgetPairedDevices() {
+        queue.async { [weak self] in
+            Settings.shared.forgetH264Devices()
+            self?.transport.invalidateWiFiPairing()
+        }
+    }
+
+    func updateFPS(_ fps: Int, wifiFPS: Int) async {
+        let newCaptureRate: Int? = queue.sync {
+            guard !stopped, targetFPS != fps || self.wifiFPS != wifiFPS else { return nil }
+            let oldCaptureRate = captureFPS
+            targetFPS = fps
+            self.wifiFPS = wifiFPS
+            nextPictureTime = -.infinity
+            updateEncoderRate()
+            return oldCaptureRate == captureFPS ? nil : captureFPS
+        }
+        if let newCaptureRate, let capture {
+            try? await capture.updateConfiguration(configuration(fps: newCaptureRate))
+        }
+    }
+
+    private func updateEncoderRate() {
+        guard let encoder else { return }
+        let wifi = transportInUse == .wifi
+        let fps = linkFPS
+        let rate = wifi ? 2_600_000 : 4_000_000
+        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
+        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: rate))
+        // A peak limit matters most when reconnecting on a busy wireless link.
+        if wifi {
+            _ = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits,
+                                     value: [500_000, 1] as CFArray)
+        } else {
+            _ = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits, value: nil)
+        }
+    }
+
+    private func meetsCadence(_ sample: CMSampleBuffer) -> Bool {
+        guard linkFPS < captureFPS else { return true }
+        let pts = sample.presentationTimeStamp.seconds
+        guard pts.isFinite else { return true }
+        let period = 1.0 / Double(linkFPS)
+        if pts - nextPictureTime >= period { nextPictureTime = pts }
+        guard pts + 0.002 >= nextPictureTime else { return false }
+        nextPictureTime += period
+        return true
+    }
+
+    private func configuration(fps: Int) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        // Allow a margin for slightly early refreshes on a 60 Hz display.
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps == 60 ? 120 : fps))
+        config.queueDepth = 3
+        config.showsCursor = true
+        config.scalesToFit = true
+        return config
+    }
+
+    private func makeEncoder() throws {
+        var session: VTCompressionSession?
+        let hardware = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
+        let status = VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height),
+            codecType: kCMVideoCodecType_H264, encoderSpecification: hardware, imageBufferAttributes: nil,
+            compressedDataAllocator: nil, outputCallback: { context, tag, status, _, sample in
+                guard let context, let tag else { return }
+                let host = Unmanaged<H264Host>.fromOpaque(context).takeUnretainedValue()
+                host.queue.async { host.handleEncoded(sample, status: status, epoch: UInt(bitPattern: tag)) }
+            }, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &session)
+        guard status == noErr, let session else { throw H264HostError("Hardware H.264 encoder: \(status)") }
+        let values: [(CFString, CFTypeRef)] = [
+            (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
+            (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
+            (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel),
+            (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: targetFPS)),
+            (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: targetFPS)),
+            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: 4_000_000))
+        ]
+        for (key, value) in values {
+            let result = VTSessionSetProperty(session, key: key, value: value)
+            guard result == noErr else { throw H264HostError("Encoder setting \(key): \(result)") }
+        }
+        let result = VTCompressionSessionPrepareToEncodeFrames(session)
+        guard result == noErr else { throw H264HostError("Prepare H.264 encoder: \(result)") }
+        encoder = session
+        Log.info("Mac hardware H.264 encoder ready")
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, let image = sample.imageBuffer else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let raw = attachments.first?[.status] as? Int, raw != SCFrameStatus.complete.rawValue { return }
+        captured += 1
+        guard clientReady, let encoder, meetsCadence(sample) else { return }
+        guard inEncoder < 3, inEncoder + unacknowledged.count < outstandingLimit else { throttled += 1; return }
+        let frameProperties = wantsKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        wantsKeyframe = false
+        inEncoder += 1
+        let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: image,
+            presentationTimeStamp: sample.presentationTimeStamp, duration: .invalid, frameProperties: frameProperties,
+            sourceFrameRefcon: UnsafeMutableRawPointer(bitPattern: generation), infoFlagsOut: nil)
+        if status != noErr { inEncoder -= 1; wantsKeyframe = true; Log.debug("Encode submission: \(status)") }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        Log.error("H.264 capture stopped: \(error.localizedDescription)")
+        onCaptureStopped?(error.localizedDescription)
+    }
+
+    private func handleEncoded(_ sample: CMSampleBuffer?, status: OSStatus, epoch: UInt) {
+        guard epoch == generation else { return }
+        inEncoder -= 1
+        guard clientReady else { return }
+        guard status == noErr, let sample, let format = sample.formatDescription, let block = sample.dataBuffer else {
+            wantsKeyframe = true
+            return
+        }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[String: Any]]
+        let keyframe = attachments?.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool != true
+        if keyframe, let exts = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Data],
+           let avcc = exts["avcC"], avcc != lastConfig {
+            lastConfig = avcc
+            let header = H264Wire.be(UInt16(width)) + H264Wire.be(UInt16(height))
+            sentBytes += transport.send(0x48, header + avcc)     // H
+        }
+        guard lastConfig != nil else { wantsKeyframe = true; return }
+        let size = CMBlockBufferGetDataLength(block)
+        guard size > 0, size <= H264Wire.maxVideoBytes - 5 else { wantsKeyframe = true; return }
+        var data = Data(count: size)
+        let result = data.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: $0.baseAddress!) }
+        guard result == noErr else { wantsKeyframe = true; return }
+
+        lastSequence &+= 1
+        unacknowledged.append(lastSequence)
+        sentAt[lastSequence] = .now()
+        encoded += 1
+        sentBytes += transport.send(0x56, H264Wire.be(lastSequence) + Data([keyframe ? 1 : 0]) + data)  // V
+    }
+
+    private func linkChanged(_ link: AppState.Connection?) {
+        generation &+= 1
+        clientReady = link != nil
+        transportInUse = link
+        wantsKeyframe = true
+        inEncoder = 0
+        lastConfig = nil
+        sentAt.removeAll(keepingCapacity: true)
+        unacknowledged.removeAll(keepingCapacity: true)
+        drawnFPS = 0
+        decodeMS = 0
+        mouse.releaseButton()
+        nextPictureTime = -.infinity
+        if link != nil { updateEncoderRate() }
+        onLink?(link)
+    }
+
+    private func control(_ type: UInt8, _ data: Data) {
+        switch type {
+        case 0x41 where data.count == 4:
+            let seq = H264Wire.number(data)
+            if let start = sentAt.removeValue(forKey: seq) {
+                unacknowledged.removeAll { $0 == seq }
+                receiptMS.append(Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
+            }
+        case 0x4b where data.isEmpty:
+            wantsKeyframe = true
+        case 0x53:
+            guard let stats = String(data: data, encoding: .ascii) else { return }
+            let fields = stats.split(separator: " ")
+            guard fields.count == 16, fields[4] == "draw", fields[10] == "decode_ms",
+                  let drawn = Double(fields[5]), let decode = Double(fields[11]),
+                  drawn.isFinite, decode.isFinite else { return }
+            drawnFPS = drawn
+            decodeMS = decode
+            Log.debug("iPad \(stats)")
+        case 0x54, 0x52, 0x57, 0x5a:
+            if touchEnabled { mouse.handle(type, data) }
+        default:
+            break
+        }
+    }
+
+    private func tick() {
+        guard !stopped else { return }
+        heartbeats += 1
+        transport.tick(sendHeartbeat: heartbeats.isMultiple(of: 2))
+        let mbps = Double(sentBytes) * 8 / 1_000_000
+        onStats?(drawnFPS, decodeMS, mbps)
+        if clientReady && Log.verbose {
+            let sorted = receiptMS.sorted()
+            let median = sorted.isEmpty ? 0 : sorted[sorted.count / 2]
+            Log.debug(String(format: "H.264 capture %d, send %d, throttle %d, %.2f Mbps, ACK median %.1f ms",
+                             captured, encoded, throttled, mbps, median))
+        }
+        captured = 0
+        encoded = 0
+        throttled = 0
+        sentBytes = 0
+        receiptMS.removeAll(keepingCapacity: true)
+    }
+}

@@ -2,7 +2,8 @@
 #
 # Builds the files for a GitHub release into build/release/:
 #   iPadScreen-<version>-macOS.zip       the Mac app, signed ad-hoc
-#   iPadScreen-<version>-iOS.deb         the iPad app (needs theos + SDK)
+#   iPadScreen-<version>-iOS-JPEG.deb    the original JPEG iPad app (with THEOS)
+#   iPadScreen-H264-<version>-iphoneos-arm.deb (with IOS_H264_SIGNED_APP)
 #   SHA256SUMS.txt
 #
 # Usage: ./release.sh
@@ -27,7 +28,11 @@ else
     echo "  → building the iPad app…"
     (cd ios && make clean >/dev/null && make package FINALPACKAGE=1 >/dev/null)
     DEB="$(ls -t ios/packages/*_iphoneos-arm.deb | grep -v debug | head -1)"
-    cp "$DEB" "$OUT/iPadScreen-$VERSION-iOS.deb"
+    cp "$DEB" "$OUT/iPadScreen-$VERSION-iOS-JPEG.deb"
+fi
+
+if [ -n "${IOS_H264_SIGNED_APP:-}" ]; then
+    ./tools/package-ios.sh "$IOS_H264_SIGNED_APP"
 fi
 
 (cd "$OUT" && shasum -a 256 * > SHA256SUMS.txt)

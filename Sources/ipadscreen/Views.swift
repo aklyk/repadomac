@@ -1,4 +1,5 @@
 import SwiftUI
+import ApplicationServices
 
 // MARK: - Menu bar panel
 
@@ -34,11 +35,13 @@ struct MenuBarPanel: View {
 
     private var controls: some View {
         VStack(spacing: 12) {
-            PairingCodeView(state: state, compact: true)
+            LinkSetupView(state: state, compact: true)
             ConnectionPicker(state: state)
+            CodecPicker(state: state)
             DisplayPicker(state: state)
             FPSSlider(state: state)
-            QualityControl(state: state)
+            if state.codec == .h264 { WiFiRatePicker(state: state) }
+            if state.codec == .jpeg { QualityControl(state: state) } else { TouchControl(state: state) }
             ScaleSlider(state: state)
         }
         .padding(.horizontal, 14)
@@ -49,7 +52,11 @@ struct MenuBarPanel: View {
         VStack(spacing: 8) {
             HStack(spacing: 14) {
                 StatItem(value: String(format: "%.0f", state.currentFPS), unit: "fps")
-                StatItem(value: String(format: "%.0f", state.currentQuality * 100), unit: "% quality")
+                if state.codec == .h264 {
+                    StatItem(value: String(format: "%.1f", state.decodeMS), unit: "ms decode")
+                } else {
+                    StatItem(value: String(format: "%.0f", state.currentQuality * 100), unit: "% quality")
+                }
                 StatItem(value: String(format: "%.1f", state.megabitsPerSecond), unit: "Mbps")
             }
             Sparkline(values: state.fpsHistory, maximum: Double(max(state.targetFPS, 1)))
@@ -124,7 +131,11 @@ struct MainWindow: View {
 
             HStack(spacing: 20) {
                 StatItem(value: String(format: "%.0f", state.currentFPS), unit: "fps")
-                StatItem(value: String(format: "%.0f", state.currentQuality * 100), unit: "% quality")
+                if state.codec == .h264 {
+                    StatItem(value: String(format: "%.1f", state.decodeMS), unit: "ms decode")
+                } else {
+                    StatItem(value: String(format: "%.0f", state.currentQuality * 100), unit: "% quality")
+                }
                 StatItem(value: String(format: "%.1f", state.megabitsPerSecond), unit: "Mbps")
                 StatItem(value: "\(state.clientCount)", unit: "devices")
             }
@@ -138,17 +149,19 @@ struct MainWindow: View {
                 Text("Settings")
                     .font(.system(size: 13, weight: .semibold))
 
-                PairingCodeView(state: state, compact: false)
+                LinkSetupView(state: state, compact: false)
 
                 Divider()
 
                 ConnectionPicker(state: state)
+                CodecPicker(state: state)
                 DisplayPicker(state: state)
 
                 Divider()
 
                 FPSSlider(state: state)
-                QualityControl(state: state)
+                if state.codec == .h264 { WiFiRatePicker(state: state) }
+                if state.codec == .jpeg { QualityControl(state: state) } else { TouchControl(state: state) }
                 ScaleSlider(state: state)
 
                 Divider()
@@ -172,7 +185,7 @@ struct AlertBanner: View {
     @ObservedObject var state: AppState
 
     var body: some View {
-        if !state.statusText.isEmpty && !state.isRunning {
+        if !state.statusText.isEmpty {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 16))
@@ -186,8 +199,10 @@ struct AlertBanner: View {
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
-                    Button("Try again") { state.onStartStop?(true) }
-                        .controlSize(.small)
+                    if !state.isRunning {
+                        Button("Try again") { state.onStartStop?(true) }
+                            .controlSize(.small)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -233,6 +248,73 @@ struct StatusBadge: View {
     }
 }
 
+struct LinkSetupView: View {
+    @ObservedObject var state: AppState
+    let compact: Bool
+    @State private var confirming = false
+
+    var body: some View {
+        if state.codec == .jpeg {
+            PairingCodeView(state: state, compact: compact)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                if state.h264Paired {
+                    HStack {
+                        Label("Wi-Fi paired", systemImage: "lock")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Forget") { confirming = true }
+                            .controlSize(.small)
+                    }
+                } else {
+                    Text("Connect USB once to pair the iPad for Wi-Fi.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .alert("Forget paired iPads?", isPresented: $confirming) {
+                Button("Forget", role: .destructive) { state.onForgetWiFi?() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Connect the iPad over USB to pair it again.")
+            }
+        }
+    }
+}
+
+struct CodecPicker: View {
+    @ObservedObject var state: AppState
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Video format").font(.system(size: 11)).foregroundStyle(.secondary)
+            Picker("Video format", selection: $state.codec) {
+                Text("H.264").tag(ScreenCodec.h264)
+                Text("JPEG / Safari").tag(ScreenCodec.jpeg)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+    }
+}
+
+struct TouchControl: View {
+    @ObservedObject var state: AppState
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("Control Mac from iPad", isOn: $state.touchEnabled)
+                .font(.system(size: 11))
+            if state.touchEnabled && !AXIsProcessTrusted() {
+                Button("Allow Accessibility…") {
+                    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
+                    _ = AXIsProcessTrustedWithOptions(options)
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+}
+
 /// The pairing code a device enters to get the stream over Wi-Fi.
 struct PairingCodeView: View {
     @ObservedObject var state: AppState
@@ -274,8 +356,8 @@ struct ConnectionPicker: View {
                 .foregroundStyle(.secondary)
 
             Picker("", selection: $state.useUSB) {
+                Text("USB first").tag(true)
                 Text("Wi-Fi").tag(false)
-                Text("USB").tag(true)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -314,7 +396,7 @@ struct FPSSlider: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("Frame rate")
+                Text(state.codec == .h264 ? "USB frame rate" : "Frame rate")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -326,6 +408,26 @@ struct FPSSlider: View {
                     get: { Double(state.targetFPS) },
                     set: { state.targetFPS = Int($0) }),
                 in: 5...60, step: 5)
+        }
+    }
+}
+
+struct WiFiRatePicker: View {
+    @ObservedObject var state: AppState
+
+    var body: some View {
+        HStack {
+            Text("Wi-Fi frame rate")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Picker("Wi-Fi frame rate", selection: $state.wifiFPS) {
+                ForEach([15, 24, 30, 45, 60], id: \.self) { rate in
+                    Text("\(rate) fps").tag(rate)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
         }
     }
 }

@@ -1,5 +1,8 @@
 # iPadScreen
 
+The ARMv7 H.264 build with USB and Wi-Fi is described in the [0.2 setup](#h264-on-ios-6).
+The 1.0.2 quick start below applies to the original JPEG app.
+
 Use an old iPad as a second display for your Mac: a real extended desktop you
 drag windows onto, with the mouse and keyboard staying on the Mac.
 
@@ -426,44 +429,58 @@ This software is based in part on the work of the Independent JPEG Group.
 It uses [libjpeg-turbo](https://libjpeg-turbo.org), distributed under the
 IJG and BSD licenses; see `ios/vendor/libjpeg-turbo/LICENSE.md`.
 
-## Experimental H.264 USB client for iOS 6
+## H.264 on iOS 6
 
-This branch adds a separate Mac command and an ARMv7 app called **iPadScreen
-H.264**. The existing JPEG app and Wi-Fi/Safari modes remain available through
-the original build. The H.264 connection runs through usbmuxd on loopback port
-19777 on each device. There is no network listener for this mode.
+Open **iPadScreen H.264** on the Mac and the iPad. Choose the BetterDisplay
+virtual screen in the Mac window and connect the cable once. This pairs the
+iPad for Wi-Fi. The first launch on the Mac may require Screen Recording
+permission. Enable Accessibility if you want to control the Mac by touching
+the iPad screen.
 
-- Build the Intel Mac host with `swift build -c release --product ips-h264`.
-  The host uses ScreenCaptureKit and an explicitly required hardware H.264
-  encoder, with B frames disabled. The macOS terminal needs Screen Recording
-  and Accessibility access for screen capture and remote mouse input.
-- Build the iPad client with `tools/build-ios.sh /path/to/iPhoneOS6.1.sdk`.
-  Sign `iPadScreenH264.app/iPadScreenH264` with `ldid -S` on the jailbroken
-  device and copy the app to `/Applications`. Refresh the icon with
+**USB first** is the default. It connects over the cable when available and
+uses paired Wi-Fi when the cable is unavailable. **Wi-Fi** keeps the app on
+the network even while the cable is attached. Change the mode in the Mac
+window, in its menu bar panel, or in the panel at the right edge of the iPad
+screen. The panel also accepts a Mac address if Bonjour discovery fails.
+
+- The Mac window reports the active transport, drawn FPS and decode time.
+  Its H.264 controls include an independent Wi-Fi frame rate and a touch
+  input toggle. The defaults are 60 FPS for USB and 30 FPS for Wi-Fi.
+- On iPad, tap the right edge to see FPS, connection status and Mac address.
+  Tap, double-tap, drag, scroll with two fingers, long-press for right click
+  or pinch for Command-scroll.
+- Select **JPEG / Safari** in the Mac window to use the original JPEG
+  client or Safari. For the H.264 and touch features, select **H.264**.
+- Wi-Fi H.264 and touch records are encrypted and authenticated with keys
+  derived from the USB pairing. The app advertises `_ips-h264._tcp` on port
+  19778. The USB tunnel listens on loopback port 19777. The Forget button
+  invalidates Wi-Fi pairing. To pair again, switch to USB first and connect
+  the cable.
+
+### Build and install 0.2
+
+- Run `./package.sh --adhoc --native` and copy `build/iPadScreen.app` to
+  Applications as **iPadScreen H.264.app**. Omit `--native` for a universal
+  build. The fork's bundle identifier keeps its settings independent of the
+  previous app. `tools/start-h264.command` opens the installed build.
+- Run `tools/build-ios.sh /path/to/iPhoneOS6.1.sdk`. Sign the ARMv7 app
+  executable with `ldid -S`. Pass the signed bundle to
+  `tools/package-ios.sh /path/to/iPadScreenH264.app` to create a DEB in
+  `build/release`. Install it and refresh the icon with
   `su mobile -c /usr/bin/uicache`.
-- Connect the 1024×768 virtual screen in BetterDisplay and plug the iPad in by
-  USB. Open **iPadScreen H.264** on the iPad, then run
-  `tools/start-h264.command` on the Mac. If several USB devices are connected,
-  pass `--udid <device identifier>`. The default target is 60 FPS at
-  1024×768. Options include `--fps 30` and `--bitrate 3000000`.
-- Touch for a click or double-click, drag with one finger, scroll with two,
-  long-press to right-click, or pinch to send Command-scroll. The host maps
-  positions to the virtual display, including displays to the left of the
-  primary monitor. Lost connections release any pressed mouse button.
 
-The iOS 6 build calls the compatibility VideoToolbox ABI and uses
-IOSurface-backed NV12 textures with OpenGL ES 2. AppleVXD390 use on the tested
-iPad2,7 was verified with the read-only IORegistry probe in `tools/vxd.c`.
-VideoToolbox's explicit hardware flag is unavailable through this firmware's
-ABI. Other firmware versions may select a different decoder.
+### Verify the stream
 
-The host prints captured and transmitted FPS. The iPad separately reports
-decoded and drawn FPS, buffer overflows, and refresh rate. The ACK interval
-measures from host send to the iPad decode receipt returned over USB. Actual
-display updates are counted at the iPad renderer. When the desktop stays
-unchanged, ScreenCaptureKit can send no new frames.
+Use `tools/start-h264.command --headless --verbose` for frame logs. The iPad
+reports rendered FPS separately from receive and decode FPS. The ACK
+interval includes transfer to the decoder and the return receipt. A static
+desktop can produce zero new frames. `tools/benchmark-pattern.swift` can drive
+a continuous animation on the virtual screen.
 
-For development, a client built with `IPS_H264_TOUCH_PROBE=1` sends a sequence
-of synthetic mouse events after the first picture. Only run that build with a
-test window on the virtual display. `tools/watch-touch.swift` observes mouse
-events on that display. The standard build excludes the synthetic sequence.
+The iOS 6 H.264 client uses the firmware's VideoToolbox ABI and NV12
+textures backed by IOSurface. On the tested iPad2,7 the decoder opened
+AppleVXD390, verified using the read-only IORegistry probe in `tools/vxd.c`.
+
+A client compiled with `IPS_H264_TOUCH_PROBE=1` sends synthetic touch
+events after the first picture. Use that build with a test window on the
+virtual display. `tools/watch-touch.swift` logs mouse events on that display.

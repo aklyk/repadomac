@@ -30,6 +30,8 @@ final class AppState: ObservableObject {
     @Published var currentQuality: Double = 0
     @Published var megabitsPerSecond: Double = 0
     @Published var frameSize: CGSize = .zero
+    @Published var decodeMS: Double = 0
+    @Published var h264Paired = Settings.shared.hasH264Pairing
 
     /// Frame rate over the last 60 seconds; drives the chart in the UI.
     @Published var fpsHistory: [Double] = []
@@ -40,6 +42,15 @@ final class AppState: ObservableObject {
     }
     @Published var useUSB: Bool {
         didSet { Settings.shared.useUSB = useUSB; onConnectionModeChanged?() }
+    }
+    @Published var codec: ScreenCodec {
+        didSet { if oldValue != codec { Settings.shared.codec = codec; onCodecChanged?() } }
+    }
+    @Published var wifiFPS: Int {
+        didSet { Settings.shared.wifiFPS = wifiFPS; onSettingsChanged?() }
+    }
+    @Published var touchEnabled: Bool {
+        didSet { Settings.shared.touchEnabled = touchEnabled; onTouchChanged?() }
     }
     @Published var autoQuality: Bool {
         didSet { Settings.shared.autoQuality = autoQuality; onSettingsChanged?() }
@@ -74,11 +85,17 @@ final class AppState: ObservableObject {
     var onConnectionModeChanged: (() -> Void)?
     var onStartStop: ((Bool) -> Void)?
     var onRegenerateCode: (() -> Void)?
+    var onCodecChanged: (() -> Void)?
+    var onTouchChanged: (() -> Void)?
+    var onForgetWiFi: (() -> Void)?
 
     init() {
         let s = Settings.shared
         targetFPS = s.fps
         useUSB = s.useUSB
+        codec = s.codec
+        wifiFPS = s.wifiFPS
+        touchEnabled = s.touchEnabled
         autoQuality = s.autoQuality
         manualQuality = s.quality
         scale = s.scale

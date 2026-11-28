@@ -1,0 +1,239 @@
+import Foundation
+import Network
+
+/// Both Network.framework and the encoder run on the same serial queue.
+final class H264Transport {
+    private final class Peer {
+        let link: NWConnection
+        let usb: Bool
+        var lastHeard = DispatchTime.now()
+        var bytes = Data()
+        var channel: H264Channel?
+        var expectedProof: String?
+        var ready = false
+
+        init(link: NWConnection, usb: Bool) { self.link = link; self.usb = usb }
+    }
+
+    private let queue: DispatchQueue
+    private let device: String?
+    private var listener: NWListener?
+    private var proxy: Process?
+    private var peers: [ObjectIdentifier: Peer] = [:]
+    private var active: Peer?
+    private var usbPreferred: Bool
+    private var stopped = false
+
+    var onLink: ((AppState.Connection?) -> Void)?
+    var onControl: ((UInt8, Data) -> Void)?
+    var onModeRequest: ((Bool) -> Void)?
+    var onError: ((String) -> Void)?
+
+    init(queue: DispatchQueue, usbPreferred: Bool, device: String?) {
+        self.queue = queue
+        self.usbPreferred = usbPreferred
+        self.device = device
+    }
+
+    func start() throws {
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ip.version = .v4 }
+        if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options { tcp.noDelay = true }
+
+        let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: H264Wire.wifiPort)!)
+        listener.service = NWListener.Service(type: H264Wire.service)
+        listener.stateUpdateHandler = { [weak self] state in
+            if case let .failed(error) = state { self?.onError?("Wi-Fi listener: \(error.localizedDescription)") }
+        }
+        listener.newConnectionHandler = { [weak self] link in self?.add(link, usb: false) }
+        self.listener = listener
+        listener.start(queue: queue)
+        maintainUSB()
+    }
+
+    func stop() {
+        stopped = true
+        listener?.cancel()
+        listener = nil
+        if let proxy, proxy.isRunning { proxy.terminate() }
+        proxy = nil
+        for peer in Array(peers.values) { close(peer) }
+    }
+
+    func setUSBPreferred(_ preferred: Bool) {
+        guard usbPreferred != preferred else { return }
+        usbPreferred = preferred
+        sendMode()
+        if preferred {
+            maintainUSB()
+        } else {
+            // Let the selector state reach the cable client before handing it off.
+            queue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
+                guard let self, !self.usbPreferred else { return }
+                for peer in Array(self.peers.values) where peer.usb { self.close(peer) }
+                if let proxy = self.proxy, proxy.isRunning { proxy.terminate() }
+                self.proxy = nil
+            }
+        }
+    }
+
+    func invalidateWiFiPairing() {
+        for peer in Array(peers.values) where !peer.usb { close(peer) }
+        // USB can immediately issue a fresh key to a still connected device.
+        if let usb = active, usb.usb { close(usb) }
+    }
+
+    func tick(sendHeartbeat: Bool) {
+        let now = DispatchTime.now()
+        for peer in Array(peers.values) where now.uptimeNanoseconds - peer.lastHeard.uptimeNanoseconds > 5_000_000_000 {
+            close(peer)
+        }
+        maintainUSB()
+        if sendHeartbeat { _ = send(0x4e) }   // N
+    }
+
+    @discardableResult
+    func send(_ type: UInt8, _ body: Data = Data()) -> Int {
+        guard let active else { return 0 }
+        if active.usb { return sendRaw(H264Wire.packet(type, body), to: active) }
+        guard let record = active.channel?.seal(type, body) else { close(active); return 0 }
+        return sendRaw(record, to: active)
+    }
+
+    private func sendMode() { send(0x4d, Data([usbPreferred ? 0 : 1])) }
+
+    private func maintainUSB() {
+        guard usbPreferred, !stopped, let path = findExecutable("iproxy") else { return }
+        if proxy?.isRunning != true {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = ["-s", "127.0.0.1"] + (device.map { ["-u", $0] } ?? []) +
+                ["\(H264Wire.usbPort):\(H264Wire.usbPort)"]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do { try process.run(); proxy = process } catch { onError?("USB tunnel: \(error.localizedDescription)"); return }
+        }
+        guard !peers.values.contains(where: { $0.usb }) else { return }
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcp)
+        let link = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: H264Wire.usbPort)!, using: parameters)
+        add(link, usb: true)
+    }
+
+    private func add(_ link: NWConnection, usb: Bool) {
+        guard !stopped, peers.count < 10, usb || active?.usb != true else { link.cancel(); return }
+        let peer = Peer(link: link, usb: usb)
+        peers[ObjectIdentifier(link)] = peer
+        link.stateUpdateHandler = { [weak self, weak peer] status in
+            guard let self, let peer, self.owns(peer) else { return }
+            switch status {
+            case .ready: self.receive(peer)
+            case .failed, .cancelled: self.close(peer)
+            default: break
+            }
+        }
+        link.start(queue: queue)
+    }
+
+    private func owns(_ peer: Peer) -> Bool { peers[ObjectIdentifier(peer.link)] === peer }
+
+    private func receive(_ peer: Peer) {
+        peer.link.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self, weak peer] data, _, done, error in
+            guard let self, let peer, self.owns(peer) else { return }
+            if let data { peer.bytes.append(data) }
+            while self.owns(peer) && peer.bytes.count >= 5 {
+                let size = Int(H264Wire.number(Data(peer.bytes.dropFirst().prefix(4))))
+                guard size <= 512 else { self.close(peer); return }
+                guard peer.bytes.count >= size + 5 else { break }
+                let type = peer.bytes[peer.bytes.startIndex]
+                let body = Data(peer.bytes.dropFirst(5).prefix(size))
+                peer.bytes.removeFirst(size + 5)
+                self.handle(type, body, peer: peer)
+            }
+            guard self.owns(peer) else { return }
+            if done || error != nil { self.close(peer) } else { self.receive(peer) }
+        }
+    }
+
+    private func handle(_ type: UInt8, _ body: Data, peer: Peer) {
+        guard peer.ready else { handshake(type, body, peer: peer); return }
+        guard active === peer else { close(peer); return }
+        let decoded: (UInt8, Data)?
+        if peer.usb { decoded = (type, body) }
+        else { decoded = type == 0x45 ? peer.channel?.open(body) : nil }
+        guard let (kind, data) = decoded else { close(peer); return }
+        peer.lastHeard = .now()
+        if kind == 0x4d, data.count == 1, let mode = data.first, mode <= 1 {
+            setUSBPreferred(mode == 0)
+            onModeRequest?(mode == 0)
+        } else {
+            onControl?(kind, data)
+        }
+    }
+
+    private func handshake(_ type: UInt8, _ body: Data, peer: Peer) {
+        if peer.usb {
+            guard type == 0x49, usbPreferred, let parts = H264Wire.fields(body, count: 2),
+                  parts[0] == "2", H264Wire.isHex(parts[1], size: 32) else { close(peer); return }
+            let id = parts[1]
+            let key = Settings.shared.h264Key(for: id) ?? PairingCrypto.randomHex(bytes: 32)
+            Settings.shared.storeH264Key(key, for: id)
+            let address = localIPAddress() ?? "-"
+            _ = sendRaw(H264Wire.packet(0x4a, Data("\(key) \(address)".utf8)), to: peer)
+            activate(peer)
+            return
+        }
+
+        if type == 0x51 && peer.expectedProof == nil,
+           let parts = H264Wire.fields(body, count: 3), parts[0] == "2",
+           H264Wire.isHex(parts[1], size: 32), H264Wire.isHex(parts[2], size: 32),
+           let stored = Settings.shared.h264Key(for: parts[1]), let key = PairingCrypto.data(fromHex: stored) {
+            let clientNonce = parts[2]
+            let serverNonce = PairingCrypto.randomHex(bytes: 16)
+            let proof = PairingCrypto.proof(key: key, tag: "ips-h264/2/server", clientNonce: clientNonce, serverNonce: serverNonce)
+            peer.expectedProof = PairingCrypto.proof(key: key, tag: "ips-h264/2/client", clientNonce: clientNonce, serverNonce: serverNonce)
+            peer.channel = H264Channel(key: key, clientNonce: clientNonce, serverNonce: serverNonce)
+            _ = sendRaw(H264Wire.packet(0x50, Data("\(serverNonce) \(proof)".utf8)), to: peer)
+            return
+        }
+
+        guard type == 0x42, let expected = peer.expectedProof,
+              let proof = String(data: body, encoding: .ascii), PairingCrypto.equal(expected, proof) else {
+            close(peer)
+            return
+        }
+        activate(peer)
+    }
+
+    private func activate(_ peer: Peer) {
+        if let current = active {
+            guard peer.usb && !current.usb else { close(peer); return }
+            close(current)
+        }
+        peer.ready = true
+        peer.lastHeard = .now()
+        active = peer
+        sendMode()
+        Log.info("H.264 connected over \(peer.usb ? "USB" : "Wi-Fi")")
+        onLink?(peer.usb ? .usb : .wifi)
+    }
+
+    private func close(_ peer: Peer) {
+        guard owns(peer) else { return }
+        peers.removeValue(forKey: ObjectIdentifier(peer.link))
+        peer.link.cancel()
+        if active === peer {
+            active = nil
+            onLink?(nil)
+        }
+    }
+
+    private func sendRaw(_ packet: Data, to peer: Peer) -> Int {
+        peer.link.send(content: packet, completion: .contentProcessed { [weak self, weak peer] error in
+            if let peer, error != nil { self?.close(peer) }
+        })
+        return packet.count
+    }
+}

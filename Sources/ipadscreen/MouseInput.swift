@@ -3,7 +3,7 @@ import ApplicationServices
 import Foundation
 
 final class MouseInput {
-    let enabled = AXIsProcessTrusted()
+    var enabled: Bool { AXIsProcessTrusted() }
     private let displayID: CGDirectDisplayID
     private let source = CGEventSource(stateID: .privateState)
     private var down = false

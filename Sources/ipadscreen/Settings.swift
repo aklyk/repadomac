@@ -1,5 +1,9 @@
 import Foundation
 
+enum ScreenCodec: String, CaseIterable {
+    case h264, jpeg
+}
+
 /// Settings that can change while the app is running.
 ///
 /// Changes from the UI go straight to the capture and streaming side, so
@@ -25,11 +29,18 @@ final class Settings {
         static let port = "port"
         static let pairingCode = "pairingCode"
         static let pairedDevices = "pairedDevices"
+        static let codec = "codec"
+        static let wifiFPS = "wifiFPS"
+        static let touchEnabled = "touchEnabled"
+        static let h264Devices = "h264Devices"
     }
 
     private init() {
         defaults.register(defaults: [
-            Key.fps: 45,
+            Key.fps: 60,
+            Key.codec: ScreenCodec.h264.rawValue,
+            Key.wifiFPS: 30,
+            Key.touchEnabled: true,
             Key.quality: 0.52,
             Key.autoQuality: true,
             Key.scale: 1.0,
@@ -72,6 +83,41 @@ final class Settings {
     var useUSB: Bool {
         get { read { defaults.bool(forKey: Key.useUSB) } }
         set { write { defaults.set(newValue, forKey: Key.useUSB) } }
+    }
+
+    var codec: ScreenCodec {
+        get { read { ScreenCodec(rawValue: defaults.string(forKey: Key.codec) ?? "") ?? .h264 } }
+        set { write { defaults.set(newValue.rawValue, forKey: Key.codec) } }
+    }
+
+    var wifiFPS: Int {
+        get { read { max(15, min(60, defaults.integer(forKey: Key.wifiFPS))) } }
+        set { write { defaults.set(max(15, min(60, newValue)), forKey: Key.wifiFPS) } }
+    }
+
+    var touchEnabled: Bool {
+        get { read { defaults.bool(forKey: Key.touchEnabled) } }
+        set { write { defaults.set(newValue, forKey: Key.touchEnabled) } }
+    }
+
+    func h264Key(for id: String) -> String? {
+        read { (defaults.dictionary(forKey: Key.h264Devices) as? [String: String])?[id] }
+    }
+
+    var hasH264Pairing: Bool {
+        read { !(defaults.dictionary(forKey: Key.h264Devices) ?? [:]).isEmpty }
+    }
+
+    func storeH264Key(_ key: String, for id: String) {
+        write {
+            var devices = defaults.dictionary(forKey: Key.h264Devices) as? [String: String] ?? [:]
+            devices[id] = key
+            defaults.set(devices, forKey: Key.h264Devices)
+        }
+    }
+
+    func forgetH264Devices() {
+        write { defaults.removeObject(forKey: Key.h264Devices) }
     }
 
     /// ID of the mirrored display. 0 means pick automatically.
@@ -146,8 +192,9 @@ final class Settings {
         lock.lock()
         if options.fpsWasSet { defaults.set(options.fps, forKey: Key.fps) }
         if options.scaleWasSet { defaults.set(options.scale, forKey: Key.scale) }
-        if options.useUSB { defaults.set(true, forKey: Key.useUSB) }
-        defaults.set(Int(options.port), forKey: Key.port)
+        if let usb = options.forceUSB { defaults.set(usb, forKey: Key.useUSB) }
+        if let codec = options.codec { defaults.set(codec.rawValue, forKey: Key.codec) }
+        if let port = options.port { defaults.set(Int(port), forKey: Key.port) }
         lock.unlock()
     }
 }

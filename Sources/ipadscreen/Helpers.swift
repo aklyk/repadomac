@@ -17,7 +17,12 @@ func displayName(_ display: SCDisplay) -> String {
 /// pixels than a physical monitor.
 func isVirtualDisplay(_ display: SCDisplay) -> Bool {
     let name = displayName(display).lowercased()
-    return name.contains("sanal") || name.contains("virtual") || name.contains("dummy")
+    // BetterDisplay's default virtual EDID vendor is BDV, even after the
+    // user renames the display. Avoid including built-ins or mirrored sinks.
+    let id = display.displayID
+    guard CGDisplayIsBuiltin(id) == 0, CGDisplayIsInMirrorSet(id) == 0 else { return false }
+    return CGDisplayVendorNumber(id) == 0x0896 ||
+        name.contains("sanal") || name.contains("virtual") || name.contains("dummy")
 }
 
 /// Sending a HiDPI display to the iPad as-is is wasted work: there's no

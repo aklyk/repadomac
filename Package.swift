@@ -5,7 +5,6 @@ let package = Package(
     name: "ipadscreen",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "ips-h264"),
         .executableTarget(
             name: "ipadscreen",
             path: "Sources/ipadscreen",

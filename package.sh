@@ -3,7 +3,7 @@
 # Builds iPadScreen.app: a universal (Intel + Apple Silicon) macOS app that
 # runs by double-clicking, with no Swift, Xcode or terminal required.
 #
-# Usage: ./package.sh [--adhoc]
+# Usage: ./package.sh [--adhoc] [--native]
 #   --adhoc  sign ad-hoc even if a local certificate exists (for builds
 #            handed to other people; see release.sh)
 set -e
@@ -11,9 +11,16 @@ set -e
 cd "$(dirname "$0")"
 
 ADHOC=0
-[ "$1" = "--adhoc" ] && ADHOC=1
+NATIVE=0
+for option in "$@"; do
+    case "$option" in
+        --adhoc) ADHOC=1 ;;
+        --native) NATIVE=1 ;;
+        *) echo "Unknown option $option" >&2; exit 2 ;;
+    esac
+done
 
-VERSION="1.0.2"
+VERSION="0.2.0"
 APP="build/iPadScreen.app"
 # Where SwiftPM puts the product depends on the toolchain version, so ask it
 # instead of hardcoding .build/<triple>/release. Newer toolchains write every
@@ -33,13 +40,16 @@ echo ""
 # builder's user name) don't end up in #file strings or debug info.
 FLAGS=(-c release -Xswiftc -file-prefix-map -Xswiftc "$PWD=.")
 
-echo "  → building arm64…"
-swift build "${FLAGS[@]}" --triple arm64-apple-macosx14.0 >/dev/null
-cp "$(swift build "${FLAGS[@]}" --triple arm64-apple-macosx14.0 --show-bin-path)/ipadscreen" "$ARM"
-
-echo "  → building x86_64…"
-swift build "${FLAGS[@]}" --triple x86_64-apple-macosx14.0 >/dev/null
-cp "$(swift build "${FLAGS[@]}" --triple x86_64-apple-macosx14.0 --show-bin-path)/ipadscreen" "$X86"
+if [ "$NATIVE" = 0 ] || [ "$(uname -m)" = arm64 ]; then
+    echo "  → building arm64…"
+    swift build "${FLAGS[@]}" --product ipadscreen --triple arm64-apple-macosx14.0 >/dev/null
+    cp "$(swift build "${FLAGS[@]}" --triple arm64-apple-macosx14.0 --show-bin-path)/ipadscreen" "$ARM"
+fi
+if [ "$NATIVE" = 0 ] || [ "$(uname -m)" = x86_64 ]; then
+    echo "  → building x86_64…"
+    swift build "${FLAGS[@]}" --product ipadscreen --triple x86_64-apple-macosx14.0 >/dev/null
+    cp "$(swift build "${FLAGS[@]}" --triple x86_64-apple-macosx14.0 --show-bin-path)/ipadscreen" "$X86"
+fi
 
 # --- Bundle ----------------------------------------------------------------
 rm -rf "$APP"
@@ -49,9 +59,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp -R Sources/ipadscreen/web "$APP/Contents/Resources/"
 cp assets/AppIcon.icns "$APP/Contents/Resources/"
 
-echo "  → creating universal binary"
-if [ -f "$X86" ]; then
+if [ -f "$ARM" ] && [ -f "$X86" ]; then
     lipo -create "$ARM" "$X86" -output "$APP/Contents/MacOS/iPadScreen"
+elif [ -f "$X86" ]; then
+    cp "$X86" "$APP/Contents/MacOS/iPadScreen"
 else
     cp "$ARM" "$APP/Contents/MacOS/iPadScreen"
 fi
@@ -68,9 +79,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleName</key>
     <string>iPadScreen</string>
     <key>CFBundleDisplayName</key>
-    <string>iPadScreen</string>
+    <string>iPadScreen H.264</string>
     <key>CFBundleIdentifier</key>
-    <string>com.george.ipadscreen</string>
+    <string>com.george.ipadscreen.h264mac</string>
     <key>CFBundleVersion</key>
     <string>$VERSION</string>
     <key>CFBundleShortVersionString</key>
@@ -83,6 +94,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Find paired iPads and stream the selected display over Wi-Fi.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_ips-h264._tcp</string>
+        <string>_ipadscreen._tcp</string>
+    </array>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

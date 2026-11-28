@@ -10,6 +10,9 @@ import AppKit
 final class Engine {
 
     private var server: StreamServer?
+    private var h264: H264Host?
+    private var transitioning = false
+    var usbDevice: String?
     private var capture: ScreenCaptureEngine?
     private var cursorStream: CursorStream?
     private var iproxy: Process?
@@ -64,7 +67,9 @@ final class Engine {
     // MARK: - Start / stop
 
     func start() async throws {
-        guard !isRunning else { return }
+        guard !isRunning, !transitioning else { return }
+        transitioning = true
+        defer { transitioning = false }
 
         let settings = Settings.shared
 
@@ -83,6 +88,12 @@ final class Engine {
         var scale = settings.scale
         if let auto = autoScale(for: display), scale == 1.0 {
             scale = auto
+        }
+
+        linkMode = settings.useUSB ? .usb : .wifi
+        if settings.codec == .h264 {
+            try await startH264(display: display, scale: scale)
+            return
         }
 
         let width = evenDimension(Double(display.width) * scale)
@@ -154,8 +165,79 @@ final class Engine {
         Log.info("Mirroring started: \(width)×\(height) @ \(settings.fps) fps")
     }
 
+    private func startH264(display: SCDisplay, scale: Double) async throws {
+        let settings = Settings.shared
+        let host = H264Host(display: display, scale: scale, fps: settings.fps, wifiFPS: settings.wifiFPS,
+                            usbPreferred: settings.useUSB, touchEnabled: settings.touchEnabled, device: usbDevice)
+        h264 = host
+        host.onLink = { [weak self, weak host] link in
+            Task { @MainActor in
+                guard let self, let host, self.h264 === host else { return }
+                self.state?.clientCount = link == nil ? 0 : 1
+                if let link { self.state?.connection = link }
+                self.state?.h264Paired = Settings.shared.hasH264Pairing
+            }
+        }
+        host.onModeRequest = { [weak self, weak host] preferred in
+            Task { @MainActor in
+                guard let self, let host, self.h264 === host else { return }
+                self.setLinkMode(preferred ? .usb : .wifi)
+            }
+        }
+        host.onStats = { [weak self, weak host] fps, decode, mbps in
+            Task { @MainActor in
+                guard let self, let host, self.h264 === host else { return }
+                self.state?.decodeMS = decode
+                self.state?.recordSample(fps: fps, quality: 0, mbps: mbps)
+            }
+        }
+        host.onError = { [weak self, weak host] message in
+            Log.error(message)
+            Task { @MainActor in
+                guard let self, let host, self.h264 === host else { return }
+                self.state?.statusText = message
+            }
+        }
+        host.onCaptureStopped = { [weak self, weak host] message in
+            Task { @MainActor in
+                guard let self, let host, self.h264 === host else { return }
+                await self.stop()
+                self.state?.statusText = message
+            }
+        }
+        do { try await host.start() } catch { h264 = nil; throw error }
+        state?.frameSize = CGSize(width: host.width, height: host.height)
+        state?.connection = settings.useUSB ? .usb : .wifi
+        state?.h264Paired = settings.hasH264Pairing
+        state?.isRunning = true
+        state?.statusText = ""
+        isRunning = true
+    }
+
+    func stopBeforeQuit() {
+        h264?.stopTransport()
+        if let iproxy, iproxy.isRunning { iproxy.terminate() }
+        server?.stop()
+    }
+
+    func applyTouchInput() {
+        h264?.setTouchEnabled(Settings.shared.touchEnabled)
+    }
+
+    func forgetH264Pairing() {
+        if let h264 { h264.forgetPairedDevices() } else { Settings.shared.forgetH264Devices() }
+        state?.h264Paired = false
+    }
+
     func stop() async {
-        guard isRunning else { return }
+        guard isRunning, !transitioning else { return }
+        transitioning = true
+        isRunning = false
+        defer { transitioning = false }
+        if let host = h264 {
+            h264 = nil
+            await host.stop()
+        }
 
         healthTimer?.invalidate()
         healthTimer = nil
@@ -183,6 +265,7 @@ final class Engine {
 
     /// Frame rate can change without interrupting the stream.
     func applyFrameRate() async {
+        await h264?.updateFPS(Settings.shared.fps, wifiFPS: Settings.shared.wifiFPS)
         await capture?.updateFrameRate(Settings.shared.fps)
     }
 
@@ -229,6 +312,7 @@ final class Engine {
         Settings.shared.useUSB = (newMode == .usb)
         if state?.useUSB != (newMode == .usb) { state?.useUSB = (newMode == .usb) }
 
+        h264?.setUSBPreferred(newMode == .usb)
         guard isRunning, let server else { return }
         server.setMode(newMode)
         capture?.useDeepQueueThresholds(newMode == .usb)
@@ -267,7 +351,7 @@ final class Engine {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
-        proc.arguments = ["\(port)", "\(port)"]
+        proc.arguments = ["-s", "127.0.0.1", "\(port):\(port)"]
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
 

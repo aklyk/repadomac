@@ -17,6 +17,7 @@
 
 @property (nonatomic, assign) id<IPSDiscoveryDelegate> delegate;
 
+- (id)initWithServiceType:(NSString *)type;
 - (void)start;
 - (void)stop;
 

@@ -2,13 +2,22 @@
 #import <QuartzCore/QuartzCore.h>
 #import "Decoder.h"
 #import "VideoView.h"
+#import "Channel.h"
+#import "IPSDiscovery.h"
+#import "IPSCrypto.h"
+#import "IPSSettingsPanel.h"
 #import <arpa/inet.h>
 #import <errno.h>
+#import <fcntl.h>
+#import <netdb.h>
+#import <poll.h>
 #import <netinet/tcp.h>
 #import <sys/socket.h>
 #import <unistd.h>
 
 static const uint16_t USBPort = 19777;
+static const uint16_t WiFiPort = 19778;
+static const uint32_t MaxPacket = 1000070;
 enum { PictureQueueDepth = 3 };
 
 static BOOL readAll(int fd, void *buffer, size_t count) {
@@ -46,13 +55,95 @@ static void put16(uint8_t *bytes, uint16_t value) {
     memcpy(bytes, &value, 2);
 }
 
-@interface Viewer : UIViewController <H264DecoderOutput, UIGestureRecognizerDelegate>
+static BOOL writePacket(int fd, uint8_t type, const void *data, uint32_t length) {
+    uint32_t big = htonl(length);
+    uint8_t header[5] = {type};
+    memcpy(header + 1, &big, 4);
+    // Keep small records in a single write. Larger picture records arrive only.
+    if (length <= 512) {
+        uint8_t packet[517];
+        memcpy(packet, header, 5);
+        if (length) memcpy(packet + 5, data, length);
+        return writeAll(fd, packet, length + 5);
+    }
+    return writeAll(fd, header, 5) && writeAll(fd, data, length);
+}
+
+static NSData *readPacket(int fd, uint8_t *type, uint32_t limit) {
+    uint8_t header[5];
+    if (!readAll(fd, header, 5)) return nil;
+    uint32_t length = read32(header + 1);
+    if (length > limit) return nil;
+    NSMutableData *packet = [NSMutableData dataWithLength:length];
+    if (length && !readAll(fd, packet.mutableBytes, length)) return nil;
+    *type = header[0];
+    return packet;
+}
+
+static BOOL writeText(int fd, uint8_t type, NSString *text) {
+    NSData *data = [text dataUsingEncoding:NSASCIIStringEncoding];
+    return data && writePacket(fd, type, data.bytes, (uint32_t)data.length);
+}
+
+static NSString *textFromData(NSData *data) {
+    return data ? [[[NSString alloc] initWithData:data encoding:NSASCIIStringEncoding] autorelease] : nil;
+}
+
+static void configureSocket(int fd) {
+    int on = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+    struct timeval sendTimeout = {0, 350000}, receiveTimeout = {5, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, sizeof(receiveTimeout));
+}
+
+static int dialWiFi(NSString *host) {
+    struct addrinfo hints = {0}, *addresses = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    char port[8];
+    snprintf(port, sizeof(port), "%u", WiFiPort);
+    if (getaddrinfo(host.UTF8String, port, &hints, &addresses)) return -1;
+
+    int fd = -1;
+    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
+        struct sockaddr_in *in = (struct sockaddr_in *)address->ai_addr;
+        if ((ntohl(in->sin_addr.s_addr) >> 24) == 127) continue;
+        fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (fd < 0) continue;
+        int flags = fcntl(fd, F_GETFL);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK)) { close(fd); fd = -1; continue; }
+        int result = connect(fd, address->ai_addr, address->ai_addrlen);
+        if (result && errno == EINPROGRESS) {
+            struct pollfd wait = {fd, POLLOUT, 0};
+            if (poll(&wait, 1, 1200) > 0) {
+                int error = 0;
+                socklen_t length = sizeof(error);
+                if (!getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) && !error) result = 0;
+            }
+        }
+        if (!result && !fcntl(fd, F_SETFL, flags)) { configureSocket(fd); break; }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(addresses);
+    return fd;
+}
+
+@interface Viewer : UIViewController <H264DecoderOutput, UIGestureRecognizerDelegate, IPSDiscoveryDelegate, IPSSettingsPanelDelegate>
 @end
 
 @implementation Viewer {
     VideoView *_video;
     UILabel *_label;
     NSLock *_socketLock;
+    NSLock *_receiveGate;
+    H264Channel *_channel;             // retained by the active receiver
+    IPSDiscovery *_discovery;
+    IPSSettingsPanel *_panel;
+    NSString *_deviceID, *_key, *_pairedHost, *_manualHost, *_discoveredHost;
+    BOOL _preferredUSB, _currentUSB, _modeRequested;
     NSLock *_frameLock;
     dispatch_queue_t _input;
     int _socket;
@@ -63,6 +154,7 @@ static void put16(uint8_t *bytes, uint16_t value) {
     BOOL _primed;
     unsigned _received, _decoded, _shown, _dropped, _errors, _refreshes;
     double _drawTotal;
+    uint64_t _receivedBytes;
 #if IPS_H264_TOUCH_PROBE
     BOOL _probeScheduled;
 #endif
@@ -81,7 +173,7 @@ static void put16(uint8_t *bytes, uint16_t value) {
     [_video release];
 
     _label = [[[UILabel alloc] initWithFrame:CGRectMake(20, 25, 550, 50)] autorelease];
-    _label.text = @"iPadScreen H.264 — Connect USB and start the Mac host";
+    _label.text = @"Waiting for iPadScreen on the Mac";
     _label.backgroundColor = [UIColor clearColor];
     _label.textColor = [UIColor whiteColor];
     _label.font = [UIFont systemFontOfSize:17];
@@ -102,6 +194,28 @@ static void put16(uint8_t *bytes, uint16_t value) {
 
     _socket = -1;
     _socketLock = [[NSLock alloc] init];
+    _receiveGate = [[NSLock alloc] init];
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    _deviceID = [[defaults stringForKey:@"DeviceID"] copy];
+    if (!H264Hex(_deviceID, 32)) {
+        [_deviceID release];
+        _deviceID = [IPSRandomHex(16) copy];
+        if (_deviceID) [defaults setObject:_deviceID forKey:@"DeviceID"];
+    }
+    _key = [[defaults stringForKey:@"PairedKey"] copy];
+    _pairedHost = [[defaults stringForKey:@"PairedHost"] copy];
+    _manualHost = [[defaults stringForKey:@"ManualHost"] copy];
+    _preferredUSB = [defaults objectForKey:@"PreferUSB"] ? [defaults boolForKey:@"PreferUSB"] : YES;
+    _panel = [[IPSSettingsPanel alloc] initWithHost:_manualHost];
+    _panel.delegate = self;
+    [_panel presentInView:_video];
+    [_panel setUSBSelected:_preferredUSB];
+    [_panel release];
+    _discovery = [[IPSDiscovery alloc] initWithServiceType:@"_ips-h264._tcp."];
+    _discovery.delegate = self;
+    [_discovery start];
+
     _frameLock = [[NSLock alloc] init];
     _input = dispatch_queue_create("ipadscreen.h264.input", DISPATCH_QUEUE_SERIAL);
     _statsTime = CFAbsoluteTimeGetCurrent();
@@ -112,6 +226,9 @@ static void put16(uint8_t *bytes, uint16_t value) {
         name:UIApplicationWillResignActiveNotification object:nil];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         [self listenUSB];
+    });
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [self connectWiFi];
     });
 }
 
@@ -147,50 +264,201 @@ static void put16(uint8_t *bytes, uint16_t value) {
                 return;
             }
             @autoreleasepool {
-                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
-                struct timeval timeout = {0, 200000};
-                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-                [_socketLock lock];
-                _socket = fd;
-                _epoch++;
-                [_socketLock unlock];
-
-                uint8_t version = 1;
-                [self send:'I' bytes:&version length:1 epoch:0];
-                [self receiveFrames:fd];
-                [_socketLock lock];
-                _socket = -1;
-                _epoch++;
+                configureSocket(fd);
+                if ([self pairOverUSB:fd]) [self serve:fd overUSB:YES channel:nil];
                 close(fd);
-                [_socketLock unlock];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    _mouseDown = NO;
-                    _label.hidden = NO;
-                });
             }
         }
     }
 }
 
-- (void)receiveFrames:(int)fd {
+- (BOOL)pairOverUSB:(int)fd {
+    if (!_deviceID || !writeText(fd, 'I', [@"2 " stringByAppendingString:_deviceID])) return NO;
+    uint8_t type = 0;
+    NSArray *parts = [textFromData(readPacket(fd, &type, 256)) componentsSeparatedByString:@" "];
+    if (type != 'J' || parts.count != 2 || !H264Hex([parts objectAtIndex:0], 64)) return NO;
+    NSString *key = [parts objectAtIndex:0], *host = [parts objectAtIndex:1];
+    struct in_addr address;
+    if (inet_pton(AF_INET, host.UTF8String, &address) != 1) host = nil;
+    [_socketLock lock];
+    [_key release];
+    _key = [key copy];
+    if (host) { [_pairedHost release]; _pairedHost = [host copy]; }
+    [_socketLock unlock];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:key forKey:@"PairedKey"];
+    if (host) [defaults setObject:host forKey:@"PairedHost"];
+    [defaults synchronize];
+    return YES;
+}
+
+- (H264Channel *)authenticateWiFi:(int)fd key:(NSString *)paired {
+    NSString *client = IPSRandomHex(16);
+    NSData *key = H264Hex(paired, 64) ? IPSDataFromHex(paired) : nil;
+    if (!_deviceID || !client || !key ||
+        !writeText(fd, 'Q', [NSString stringWithFormat:@"2 %@ %@", _deviceID, client])) return nil;
+
+    uint8_t type = 0;
+    NSArray *parts = [textFromData(readPacket(fd, &type, 256)) componentsSeparatedByString:@" "];
+    if (type != 'P' || parts.count != 2) return nil;
+    NSString *server = [parts objectAtIndex:0], *proof = [parts objectAtIndex:1];
+    if (!H264Hex(server, 32) || !H264Hex(proof, 64) ||
+        !IPSEqual(proof, IPSProof(key, @"ips-h264/2/server", client, server))) return nil;
+    if (!writeText(fd, 'B', IPSProof(key, @"ips-h264/2/client", client, server))) return nil;
+    return [[[H264Channel alloc] initWithKey:key clientNonce:client serverNonce:server] autorelease];
+}
+
+- (void)connectWiFi {
+    for (;;) {
+        @autoreleasepool {
+            [_socketLock lock];
+            BOOL waiting = _socket < 0;
+            NSString *key = [_key retain];
+            NSString *manual = [_manualHost retain];
+            NSString *saved = [_pairedHost retain];
+            NSString *discovered = [_discoveredHost retain];
+            [_socketLock unlock];
+            if (waiting && key) {
+                NSMutableArray *hosts = [NSMutableArray arrayWithCapacity:2];
+                if (manual.length) {
+                    [hosts addObject:manual];
+                } else {
+                    if (saved.length) [hosts addObject:saved];
+                    if (discovered.length && ![hosts containsObject:discovered]) [hosts addObject:discovered];
+                }
+                for (NSString *host in hosts) {
+                    int fd = dialWiFi(host);
+                    if (fd < 0) continue;
+                    H264Channel *channel = [self authenticateWiFi:fd key:key];
+                    if (channel) [self serve:fd overUSB:NO channel:channel];
+                    close(fd);
+                    if (channel) break;
+                }
+            }
+            [key release];
+            [manual release];
+            [saved release];
+            [discovered release];
+        }
+        usleep(500000);
+    }
+}
+
+- (void)serve:(int)fd overUSB:(BOOL)usb channel:(H264Channel *)channel {
+    [_socketLock lock];
+    if (_socket >= 0) {
+        if (!usb || _currentUSB) { [_socketLock unlock]; return; }
+        shutdown(_socket, SHUT_RDWR);
+    }
+    [_socketLock unlock];
+
+    // Retire the previous decoder before the new connection hands us pictures.
+    [_receiveGate lock];
+    [_socketLock lock];
+    _socket = fd;
+    _currentUSB = usb;
+    _channel = channel;
+    _epoch++;
+    [_socketLock unlock];
+    NSLog(@"H.264 connected over %@", usb ? @"USB" : @"Wi-Fi");
+
+    [self receiveFrames:fd channel:channel];
+    [_socketLock lock];
+    _socket = -1;
+    _channel = nil;
+    _epoch++;
+    [_socketLock unlock];
+    [_receiveGate unlock];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        _mouseDown = NO;
+        [_socketLock lock];
+        BOOL waiting = _socket < 0;
+        [_socketLock unlock];
+        if (waiting) _label.hidden = NO;
+    });
+}
+
+- (void)applyHostMode:(BOOL)usb {
+    [_socketLock lock];
+    BOOL requested = _modeRequested;
+    BOOL wantedUSB = _preferredUSB;
+    _modeRequested = NO;
+    if (!requested) _preferredUSB = usb;
+    [_socketLock unlock];
+    if (requested && wantedUSB != usb) {
+        uint8_t mode = wantedUSB ? 0 : 1;
+        [self send:'M' bytes:&mode length:1 epoch:0];
+        return;
+    }
+    [[NSUserDefaults standardUserDefaults] setBool:usb forKey:@"PreferUSB"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [_panel setUSBSelected:usb]; });
+}
+
+- (void)settingsPanelDidSelectUSB:(BOOL)usb {
+    [_socketLock lock];
+    _preferredUSB = usb;
+    _modeRequested = _socket < 0;
+    [_socketLock unlock];
+    [[NSUserDefaults standardUserDefaults] setBool:usb forKey:@"PreferUSB"];
+    uint8_t mode = usb ? 0 : 1;
+    [self enqueue:'M' data:[NSData dataWithBytes:&mode length:1]];
+}
+
+- (void)settingsPanelDidChangeHost:(NSString *)host {
+    NSString *trimmed = [host stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length > 253) return;
+    [_socketLock lock];
+    [_manualHost release];
+    _manualHost = [trimmed copy];
+    if (_socket >= 0 && !_currentUSB) shutdown(_socket, SHUT_RDWR);
+    [_socketLock unlock];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (trimmed.length) [defaults setObject:trimmed forKey:@"ManualHost"];
+    else [defaults removeObjectForKey:@"ManualHost"];
+}
+
+- (void)settingsPanelDidRequestReconnect {
+    [_socketLock lock];
+    if (_socket >= 0) shutdown(_socket, SHUT_RDWR);
+    [_socketLock unlock];
+}
+
+- (void)discovery:(IPSDiscovery *)source didFindHost:(NSString *)host name:(NSString *)name {
+    [_socketLock lock];
+    [_discoveredHost release];
+    _discoveredHost = [host copy];
+    [_socketLock unlock];
+    [_panel setDiscoveredHost:host name:name];
+}
+
+- (void)receiveFrames:(int)fd channel:(H264Channel *)channel {
     H264Decoder *decoder = nil;
     BOOL needKeyframe = YES;
-    uint8_t header[5];
-    while (readAll(fd, header, sizeof(header))) {
+    for (;;) {
         @autoreleasepool {
-            uint32_t size = read32(header + 1);
-            if (size == 0 || size > 1000005) break;
-            NSMutableData *payload = [NSMutableData dataWithLength:size];
-            if (!readAll(fd, payload.mutableBytes, size)) break;
+            uint8_t kind = 0;
+            NSData *payload = readPacket(fd, &kind, MaxPacket);
+            if (!payload) break;
+            NSUInteger networkBytes = payload.length + 5;
+            if (channel) {
+                if (kind != 'E') break;
+                payload = [channel open:payload type:&kind];
+                if (!payload) break;
+            }
+            uint32_t size = (uint32_t)payload.length;
             const uint8_t *bytes = payload.bytes;
-            if (header[0] == 'H' && size >= 11 && size <= 1024) {
+            if (kind == 'N' && !size) continue;
+            if (kind == 'M' && size == 1 && bytes[0] <= 1) {
+                [self applyHostMode:bytes[0] == 0];
+                continue;
+            }
+            if (kind == 'H' && size >= 11 && size <= 1024) {
                 [decoder release];
                 decoder = [[H264Decoder alloc] initWithConfiguration:[payload subdataWithRange:NSMakeRange(4, size - 4)]
                     width:(bytes[0] << 8) | bytes[1] height:(bytes[2] << 8) | bytes[3] output:self];
                 if (!decoder) break;
                 needKeyframe = YES;
-            } else if (header[0] == 'V' && size > 5 && decoder) {
+            } else if (kind == 'V' && size > 5 && decoder) {
                 uint32_t sequence = read32(bytes);
                 BOOL keyframe = (bytes[4] & 1) != 0;
                 CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
@@ -199,6 +467,7 @@ static void put16(uint8_t *bytes, uint16_t value) {
                                                  sequence:sequence keyframe:keyframe];
                 [_frameLock lock];
                 _received++;
+                _receivedBytes += networkBytes;
                 if (tried) _decodeTotal += (CFAbsoluteTimeGetCurrent() - start);
                 if (tried && !success) _errors++;
                 [_frameLock unlock];
@@ -271,6 +540,8 @@ static void put16(uint8_t *bytes, uint16_t value) {
     [_frameLock lock];
     unsigned rx = _received, dec = _decoded, drop = _dropped, errs = _errors;
     double ms = (dec + errs) ? _decodeTotal * 1000 / (dec + errs) : 0;
+    double mbps = (double)_receivedBytes * 8.0 / elapsed / 1000000.0;
+    _receivedBytes = 0;
     _received = _decoded = _dropped = _errors = 0;
     _decodeTotal = 0;
     [_frameLock unlock];
@@ -278,6 +549,15 @@ static void put16(uint8_t *bytes, uint16_t value) {
         rx / elapsed, dec / elapsed, _shown / elapsed, drop, errs, ms, _refreshes / elapsed,
         _shown ? _drawTotal * 1000 / _shown : 0];
     [self enqueue:'S' data:[stats dataUsingEncoding:NSASCIIStringEncoding]];
+    [_socketLock lock];
+    NSString *status = _socket >= 0 ? (_currentUSB ? @"USB" : @"Wi-Fi") :
+        (_key ? @"Connecting…" : @"Pair over USB");
+    [_socketLock unlock];
+    [_panel updateConnection:status drawFPS:_shown / elapsed netFPS:rx / elapsed decodeMS:ms
+                        mbps:mbps dropped:drop frameSize:_video.videoSize];
+    if (_label.hidden == NO)
+        _label.text = [status isEqualToString:@"Pair over USB"] ?
+            @"Start iPadScreen and connect USB to pair" : @"Waiting for iPadScreen on the Mac";
     _shown = _refreshes = 0;
     _drawTotal = 0;
     _statsTime = now;
@@ -285,14 +565,18 @@ static void put16(uint8_t *bytes, uint16_t value) {
 
 // Both the receiver and the gesture queue write complete messages under the same lock.
 - (void)send:(uint8_t)type bytes:(const void *)bytes length:(uint32_t)length epoch:(unsigned)epoch {
-    uint32_t encoded = htonl(length);
-    uint8_t message[261] = {type};
-    if (length > sizeof(message) - 5) return;
-    memcpy(message + 1, &encoded, 4);
-    if (length) memcpy(message + 5, bytes, length);
+    if (length > 256) return;
     [_socketLock lock];
-    if (_socket >= 0 && (epoch == 0 || _epoch == epoch) && !writeAll(_socket, message, 5 + length))
-        shutdown(_socket, SHUT_RDWR);
+    if (_socket >= 0 && (epoch == 0 || _epoch == epoch)) {
+        BOOL sent;
+        if (_channel) {
+            NSData *sealed = [_channel seal:type bytes:bytes length:length];
+            sent = sealed && writePacket(_socket, 'E', sealed.bytes, (uint32_t)sealed.length);
+        } else {
+            sent = writePacket(_socket, type, bytes, length);
+        }
+        if (!sent) shutdown(_socket, SHUT_RDWR);
+    }
     [_socketLock unlock];
 }
 
@@ -311,8 +595,12 @@ static void put16(uint8_t *bytes, uint16_t value) {
         ([r isKindOfClass:[UIPinchGestureRecognizer class]] || [other isKindOfClass:[UIPinchGestureRecognizer class]]);
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)r shouldReceiveTouch:(UITouch *)touch {
+    return ![touch.view isDescendantOfView:_panel];
+}
+
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)r {
-    return CGRectContainsPoint([_video videoRect], [r locationInView:_video]);
+    return !_panel.isOpen && CGRectContainsPoint([_video videoRect], [r locationInView:_video]);
 }
 
 - (void)coordinates:(CGPoint)point into:(uint8_t *)out {

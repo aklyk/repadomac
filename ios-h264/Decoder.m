@@ -42,7 +42,7 @@ static void onPicture(void *ref, void *frameRef, OSStatus status, uint32_t flags
 
     const uint8_t *bytes = avcc.bytes;
     if (avcc.length < 7 || bytes[0] != 1 || (bytes[4] & 3) != 3 ||
-        width < 320 || width > 1024 || height < 240 || height > 768 || (width | height) & 1) {
+        width < 64 || width > 1024 || height < 64 || height > 768 || (width | height) & 1) {
         [self release];
         return nil;
     }

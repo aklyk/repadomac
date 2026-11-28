@@ -6,8 +6,8 @@ import AppKit
 // MARK: - Arguments
 
 struct Options {
-    var port: UInt16 = 8765
-    var fps: Int = 45
+    var port: UInt16?
+    var fps: Int = 60
     var scale: Double = 1.0
     var displayIndex: Int?
     var listOnly = false
@@ -16,7 +16,9 @@ struct Options {
 
     var scaleWasSet = false
     var fpsWasSet = false
-    var useUSB = false
+    var forceUSB: Bool?
+    var codec: ScreenCodec?
+    var device: String?
 }
 
 func parseArguments() -> Options {
@@ -45,7 +47,23 @@ func parseArguments() -> Options {
         case "--list", "-l":
             opts.listOnly = true
         case "--usb", "-u":
-            opts.useUSB = true
+            opts.forceUSB = true
+        case "--wifi":
+            opts.forceUSB = false
+        case "--codec":
+            guard let value = args.first.flatMap(ScreenCodec.init(rawValue:)) else {
+                printUsage()
+                exit(2)
+            }
+            opts.codec = value
+            args.removeFirst()
+        case "--udid":
+            guard let value = args.first, !value.hasPrefix("-") else {
+                printUsage()
+                exit(2)
+            }
+            opts.device = value
+            args.removeFirst()
         case "--headless", "-H":
             opts.headless = true
         case "--verbose", "-v":
@@ -76,9 +94,12 @@ func printUsage() {
       -l, --list            list displays and exit
       -d, --display <n>     number of the display to mirror
       -p, --port <n>        server port (default: 8765)
-      -f, --fps <n>         target frame rate, 1-60 (default: 45)
+      -f, --fps <n>         target frame rate, 1-60 (default: 60)
       -s, --scale <n>       capture scale, 0.25-1.0 (default: automatic)
-      -u, --usb             connect over USB
+      -u, --usb            prefer USB, use Wi-Fi when the cable is absent
+          --wifi           use Wi-Fi even when the cable is attached
+          --codec <name>   h264 or jpeg (default: h264)
+          --udid <id>      select the USB iPad when more than one is attached
       -v, --verbose         verbose logging
       -h, --help            show this help
 
@@ -96,7 +117,7 @@ struct IPadScreenApp: App {
         // The window is the first scene because SwiftUI shows the first
         // scene at launch. With the menu bar extra first, the window never
         // opened and a first-time user was left with an inert Dock icon.
-        Window("iPadScreen", id: "main") {
+        Window("iPadScreen H.264", id: "main") {
             MainWindow(state: delegate.state)
                 .background(WindowOpenerCapture(delegate: delegate))
         }
@@ -160,6 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let options = parseArguments()
         Log.verbose = options.verbose
         Settings.shared.applyCommandLine(options)
+        engine.usbDevice = options.device
+        state.targetFPS = Settings.shared.fps
+        state.useUSB = Settings.shared.useUSB
+        state.codec = Settings.shared.codec
+        state.scale = Settings.shared.scale
 
         // --list and --headless run without UI; close the window that
         // opens at launch.
@@ -198,6 +224,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        engine.stopBeforeQuit()
+    }
+
     func attach() async {
         guard !attached else { return }
         attached = true
@@ -220,6 +250,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.engine.applyQuality()
             }
         }
+        state.onCodecChanged = { [weak self] in
+            Task { @MainActor in await self?.engine.applyScale() }
+        }
+        state.onTouchChanged = { [weak self] in self?.engine.applyTouchInput() }
+        state.onForgetWiFi = { [weak self] in self?.engine.forgetH264Pairing() }
         state.onRegenerateCode = { [weak self] in
             self?.engine.regeneratePairingCode()
         }
@@ -349,6 +384,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var exitSignals: [DispatchSourceSignal] = []
+
     private func runHeadless(_ options: Options) {
         Task { @MainActor in
             guard ensureScreenRecordingPermission() else {
@@ -374,19 +411,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 exit(1)
             }
 
-            let ip = localIPAddress() ?? "<mac-ip>"
-            let port = Settings.shared.port
-            print("""
+            if Settings.shared.codec == .jpeg {
+                let ip = localIPAddress() ?? "<mac-ip>"
+                print("Safari on the iPad: http://\(ip):\(Settings.shared.port)")
+                print("Pairing code: \(Settings.shared.pairingCode)")
+            } else {
+                print("Open iPadScreen H.264 on the iPad. Connect USB once to enable Wi-Fi pairing.")
+            }
+            print("Press Ctrl-C to stop")
 
-              Safari on the iPad: http://\(ip):\(port)
-              Pairing code:       \(Settings.shared.pairingCode)
-              Press Ctrl-C to stop
-
-            """)
-
-            signal(SIGINT) { _ in
-                print("")
-                exit(0)
+            for number in [SIGINT, SIGTERM] {
+                signal(number, SIG_IGN)
+                let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+                source.setEventHandler { [weak self] in
+                    Task { @MainActor in
+                        await self?.engine.stop()
+                        exit(0)
+                    }
+                }
+                exitSignals.append(source)
+                source.resume()
             }
         }
     }

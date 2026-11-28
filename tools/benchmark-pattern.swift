@@ -5,7 +5,8 @@ import QuartzCore
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 guard let screen = NSScreen.screens.first(where: {
-    $0 != NSScreen.main && $0.frame.width == 1024 && $0.frame.height == 768
+    let id = $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+    return id != CGMainDisplayID() && $0.frame.width == 1024 && $0.frame.height == 768
 }) else { fatalError("The extended 1024x768 screen is missing") }
 
 let window = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)

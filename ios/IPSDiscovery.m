@@ -10,6 +10,7 @@ static NSString * const kServiceType = @"_ipadscreen._tcp.";
 
 @implementation IPSDiscovery {
     NSNetServiceBrowser *_browser;
+    NSString *_serviceType;
     // Services must be retained while they resolve; the browser doesn't
     // keep them alive.
     NSMutableArray *_resolving;
@@ -18,8 +19,13 @@ static NSString * const kServiceType = @"_ipadscreen._tcp.";
 @synthesize delegate = _delegate;
 
 - (id)init {
+    return [self initWithServiceType:kServiceType];
+}
+
+- (id)initWithServiceType:(NSString *)type {
     self = [super init];
     if (self) {
+        _serviceType = [type copy];
         _resolving = [[NSMutableArray alloc] init];
     }
     return self;
@@ -31,6 +37,7 @@ static NSString * const kServiceType = @"_ipadscreen._tcp.";
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [self stop];
     [_resolving release];
+    [_serviceType release];
     [super dealloc];
 }
 
@@ -38,7 +45,7 @@ static NSString * const kServiceType = @"_ipadscreen._tcp.";
     if (_browser) return;
     _browser = [[NSNetServiceBrowser alloc] init];
     _browser.delegate = self;
-    [_browser searchForServicesOfType:kServiceType inDomain:@"local."];
+    [_browser searchForServicesOfType:_serviceType inDomain:@"local."];
 }
 
 - (void)stop {

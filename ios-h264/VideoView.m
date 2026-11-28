@@ -74,6 +74,8 @@ static GLuint compileShader(GLenum type, const GLchar *source) {
     return YES;
 }
 
+- (CGSize)videoSize { return _videoSize; }
+
 - (CGRect)videoRect {
     CGRect bounds = self.bounds;
     if (_videoSize.width == 0 || _videoSize.height == 0) return CGRectZero;
