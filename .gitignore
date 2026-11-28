@@ -16,3 +16,6 @@ ios/obj/
 
 # Intermediate icon set; AppIcon.icns is generated from it and committed
 assets/icon.iconset/
+
+# Local measurement logs
+logs/

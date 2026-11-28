@@ -425,3 +425,45 @@ licenses; see below.
 This software is based in part on the work of the Independent JPEG Group.
 It uses [libjpeg-turbo](https://libjpeg-turbo.org), distributed under the
 IJG and BSD licenses; see `ios/vendor/libjpeg-turbo/LICENSE.md`.
+
+## Experimental H.264 USB client for iOS 6
+
+This branch adds a separate Mac command and an ARMv7 app called **iPadScreen
+H.264**. The existing JPEG app and Wi-Fi/Safari modes remain available through
+the original build. The H.264 connection runs through usbmuxd on loopback port
+19777 on each device. There is no network listener for this mode.
+
+- Build the Intel Mac host with `swift build -c release --product ips-h264`.
+  The host uses ScreenCaptureKit and an explicitly required hardware H.264
+  encoder, with B frames disabled. The macOS terminal needs Screen Recording
+  and Accessibility access for screen capture and remote mouse input.
+- Build the iPad client with `tools/build-ios.sh /path/to/iPhoneOS6.1.sdk`.
+  Sign `iPadScreenH264.app/iPadScreenH264` with `ldid -S` on the jailbroken
+  device and copy the app to `/Applications`. Refresh the icon with
+  `su mobile -c /usr/bin/uicache`.
+- Connect the 1024×768 virtual screen in BetterDisplay and plug the iPad in by
+  USB. Open **iPadScreen H.264** on the iPad, then run
+  `tools/start-h264.command` on the Mac. If several USB devices are connected,
+  pass `--udid <device identifier>`. The default target is 60 FPS at
+  1024×768. Options include `--fps 30` and `--bitrate 3000000`.
+- Touch for a click or double-click, drag with one finger, scroll with two,
+  long-press to right-click, or pinch to send Command-scroll. The host maps
+  positions to the virtual display, including displays to the left of the
+  primary monitor. Lost connections release any pressed mouse button.
+
+The iOS 6 build calls the compatibility VideoToolbox ABI and uses
+IOSurface-backed NV12 textures with OpenGL ES 2. AppleVXD390 use on the tested
+iPad2,7 was verified with the read-only IORegistry probe in `tools/vxd.c`.
+VideoToolbox's explicit hardware flag is unavailable through this firmware's
+ABI. Other firmware versions may select a different decoder.
+
+The host prints captured and transmitted FPS. The iPad separately reports
+decoded and drawn FPS, buffer overflows, and refresh rate. The ACK interval
+measures from host send to the iPad decode receipt returned over USB. Actual
+display updates are counted at the iPad renderer. When the desktop stays
+unchanged, ScreenCaptureKit can send no new frames.
+
+For development, a client built with `IPS_H264_TOUCH_PROBE=1` sends a sequence
+of synthetic mouse events after the first picture. Only run that build with a
+test window on the virtual display. `tools/watch-touch.swift` observes mouse
+events on that display. The standard build excludes the synthetic sequence.

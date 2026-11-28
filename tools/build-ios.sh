@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+sdk="${1:-$PWD/build/iPhoneOS6.1.sdk}"
+app="${IPS_APP_DIR:-$PWD/build/iPadScreenH264.app}"
+mkdir -p "$app"
+cp assets/ios-icons/Icon-72.png assets/ios-icons/Icon-72@2x.png "$app/"
+cp ios-h264/Info.plist "$app/Info.plist"
+xcrun clang -target armv7-apple-ios6.0 -isysroot "$sdk" -O2 -Wall -fno-objc-arc -DIPS_H264_TOUCH_PROBE="${IPS_H264_TOUCH_PROBE:-0}" \
+    -fuse-ld="$(xcrun -f ld-classic)" \
+    ios-h264/Viewer.m ios-h264/Decoder.m ios-h264/VideoView.m \
+    -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore \
+    -framework CoreVideo -framework CoreMedia -framework AVFoundation -framework VideoToolbox \
+    -framework OpenGLES -framework GLKit -o "$app/iPadScreenH264"
+file "$app/iPadScreenH264"
