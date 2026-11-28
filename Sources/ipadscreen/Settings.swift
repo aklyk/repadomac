@@ -12,8 +12,8 @@ enum ScreenCodec: String, CaseIterable {
 final class Settings {
 
     static let shared = Settings()
-    static let usbBitrateRange = 1_500...12_000  // kbps
-    static let wifiBitrateRange = 800...4_000
+    static let usbBitratePresets = [1_500, 2_600, 4_000, 6_000, 8_000, 12_000]  // kbps
+    static let wifiBitratePresets = [800, 1_500, 2_600, 3_200, 4_000]
 
     /// Called whenever a setting changes. The engine and the UI subscribe.
     var onChange: ((Settings) -> Void)?
@@ -102,17 +102,23 @@ final class Settings {
     }
 
     var usbBitrateKbps: Int {
-        get { read { clampedBitrate(defaults.integer(forKey: Key.usbBitrate), to: Self.usbBitrateRange) } }
-        set { write { defaults.set(clampedBitrate(newValue, to: Self.usbBitrateRange), forKey: Key.usbBitrate) } }
+        get { read { nearestBitrate(defaults.integer(forKey: Key.usbBitrate), in: Self.usbBitratePresets) } }
+        set { write { defaults.set(nearestBitrate(newValue, in: Self.usbBitratePresets), forKey: Key.usbBitrate) } }
     }
 
     var wifiBitrateKbps: Int {
-        get { read { clampedBitrate(defaults.integer(forKey: Key.wifiBitrate), to: Self.wifiBitrateRange) } }
-        set { write { defaults.set(clampedBitrate(newValue, to: Self.wifiBitrateRange), forKey: Key.wifiBitrate) } }
+        get { read { nearestBitrate(defaults.integer(forKey: Key.wifiBitrate), in: Self.wifiBitratePresets) } }
+        set { write { defaults.set(nearestBitrate(newValue, in: Self.wifiBitratePresets), forKey: Key.wifiBitrate) } }
     }
 
-    private func clampedBitrate(_ value: Int, to range: ClosedRange<Int>) -> Int {
-        min(range.upperBound, max(range.lowerBound, value))
+    /// Older releases stored arbitrary slider positions. Match the closest
+    /// preset and prefer the lower bitrate when the distances are equal.
+    private func nearestBitrate(_ value: Int, in presets: [Int]) -> Int {
+        guard let index = presets.firstIndex(where: { $0 >= value }) else { return presets.last! }
+        let upper = presets[index]
+        guard index > 0 else { return upper }
+        let lower = presets[index - 1]
+        return value - lower <= upper - value ? lower : upper
     }
 
     var touchEnabled: Bool {

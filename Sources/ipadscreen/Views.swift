@@ -444,28 +444,24 @@ struct H264BitrateControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            bitrate("USB bitrate", $state.usbBitrateKbps, range: Settings.usbBitrateRange)
-            bitrate("Wi-Fi bitrate", $state.wifiBitrateKbps, range: Settings.wifiBitrateRange)
+            bitrate("USB bitrate", $state.usbBitrateKbps, presets: Settings.usbBitratePresets)
+            bitrate("Wi-Fi bitrate", $state.wifiBitrateKbps, presets: Settings.wifiBitratePresets)
         }
     }
 
-    private func bitrate(_ title: LocalizedStringKey, _ kbps: Binding<Int>, range: ClosedRange<Int>) -> some View {
-        let value = Double(kbps.wrappedValue) / 1_000
-        let formatted = value.formatted(.number.precision(.fractionLength(1)))
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title).font(.system(size: 11)).foregroundStyle(.secondary)
-                Spacer()
-                Text("\(formatted) Mbps").font(.system(size: 11, design: .monospaced))
-            }
-            Slider(value: Binding(get: { Double(kbps.wrappedValue) },
-                                  set: { kbps.wrappedValue = Int($0.rounded()) }),
-                   in: Double(range.lowerBound)...Double(range.upperBound), step: 100) {
-                Text(title)
+    private func bitrate(_ title: LocalizedStringKey, _ kbps: Binding<Int>, presets: [Int]) -> some View {
+        HStack {
+            Text(title).font(.system(size: 11)).foregroundStyle(.secondary)
+            Spacer()
+            Picker(title, selection: kbps) {
+                ForEach(presets, id: \.self) { rate in
+                    let value = Double(rate) / 1_000
+                    let formatted = value.formatted(.number.precision(.fractionLength(0...1)))
+                    Text("\(formatted) Mbps").tag(rate)
+                }
             }
             .labelsHidden()
-            .accessibilityLabel(Text(title))
-            .accessibilityValue(Text("\(formatted) Mbps"))
+            .fixedSize()
             .help("Target average H.264 video bitrate for this connection")
         }
     }
