@@ -446,6 +446,10 @@ screen. The panel also accepts a Mac address if Bonjour discovery fails.
 - The Mac window reports the active transport, drawn FPS and decode time.
   Its H.264 controls include an independent Wi-Fi frame rate and a touch
   input toggle. The defaults are 60 FPS for USB and 30 FPS for Wi-Fi.
+  USB bitrate offers 1.5–12 Mbps (default 4), and Wi-Fi bitrate offers
+  0.8–4 Mbps (default 2.6). Each is an average encoder target and can be
+  adjusted while streaming. The Mac bitrate controls work with the 0.2.0
+  iPad client.
 - On iPad, tap the right edge to see FPS, connection status and Mac address.
   Tap, double-tap, drag, scroll with two fingers, long-press for right click
   or pinch for Command-scroll.

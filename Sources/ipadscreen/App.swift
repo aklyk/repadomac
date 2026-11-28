@@ -253,6 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onCodecChanged = { [weak self] in
             Task { @MainActor in await self?.engine.applyScale() }
         }
+        state.onBitrateChanged = { [weak self] in self?.engine.applyBitrate() }
         state.onTouchChanged = { [weak self] in self?.engine.applyTouchInput() }
         state.onForgetWiFi = { [weak self] in self?.engine.forgetH264Pairing() }
         state.onRegenerateCode = { [weak self] in

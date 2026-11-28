@@ -40,7 +40,11 @@ struct MenuBarPanel: View {
             CodecPicker(state: state)
             DisplayPicker(state: state)
             FPSSlider(state: state)
-            if state.codec == .h264 { WiFiRatePicker(state: state) }
+            if state.codec == .h264 {
+                WiFiRatePicker(state: state)
+                DisclosureGroup("H.264 bitrate") { H264BitrateControls(state: state) }
+                    .font(.system(size: 11))
+            }
             if state.codec == .jpeg { QualityControl(state: state) } else { TouchControl(state: state) }
             ScaleSlider(state: state)
         }
@@ -160,7 +164,10 @@ struct MainWindow: View {
                 Divider()
 
                 FPSSlider(state: state)
-                if state.codec == .h264 { WiFiRatePicker(state: state) }
+                if state.codec == .h264 {
+                    WiFiRatePicker(state: state)
+                    H264BitrateControls(state: state)
+                }
                 if state.codec == .jpeg { QualityControl(state: state) } else { TouchControl(state: state) }
                 ScaleSlider(state: state)
 
@@ -428,6 +435,38 @@ struct WiFiRatePicker: View {
             }
             .labelsHidden()
             .fixedSize()
+        }
+    }
+}
+
+struct H264BitrateControls: View {
+    @ObservedObject var state: AppState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            bitrate("USB bitrate", $state.usbBitrateKbps, range: Settings.usbBitrateRange)
+            bitrate("Wi-Fi bitrate", $state.wifiBitrateKbps, range: Settings.wifiBitrateRange)
+        }
+    }
+
+    private func bitrate(_ title: LocalizedStringKey, _ kbps: Binding<Int>, range: ClosedRange<Int>) -> some View {
+        let value = Double(kbps.wrappedValue) / 1_000
+        let formatted = value.formatted(.number.precision(.fractionLength(1)))
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).font(.system(size: 11)).foregroundStyle(.secondary)
+                Spacer()
+                Text("\(formatted) Mbps").font(.system(size: 11, design: .monospaced))
+            }
+            Slider(value: Binding(get: { Double(kbps.wrappedValue) },
+                                  set: { kbps.wrappedValue = Int($0.rounded()) }),
+                   in: Double(range.lowerBound)...Double(range.upperBound), step: 100) {
+                Text(title)
+            }
+            .labelsHidden()
+            .accessibilityLabel(Text(title))
+            .accessibilityValue(Text("\(formatted) Mbps"))
+            .help("Target average H.264 video bitrate for this connection")
         }
     }
 }

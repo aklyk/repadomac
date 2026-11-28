@@ -269,6 +269,10 @@ final class Engine {
         await capture?.updateFrameRate(Settings.shared.fps)
     }
 
+    func applyBitrate() {
+        h264?.refreshBitrate()
+    }
+
     func applyQuality() {
         let s = Settings.shared
         capture?.setQuality(s.autoQuality ? nil : s.quality, auto: s.autoQuality)

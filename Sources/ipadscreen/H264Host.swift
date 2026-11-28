@@ -23,6 +23,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var generation: UInt = 1
     private var targetFPS: Int
     private var wifiFPS: Int
+    private var appliedBitrate: Int?
+    private var encoderUsesWiFi = false
+    private var bitrateUpdate: DispatchWorkItem?
     private var nextPictureTime = -Double.infinity
     private var clientReady = false
     private var stopped = false
@@ -72,7 +75,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() async throws {
-        try makeEncoder()
+        let bitrate = Settings.shared.usbBitrateKbps * 1_000
+        encoder = try makeEncoder(fps: targetFPS, bitrate: bitrate, wifi: false)
+        appliedBitrate = bitrate
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let capture = SCStream(filter: filter, configuration: configuration(fps: captureFPS), delegate: self)
         self.capture = capture
@@ -107,6 +112,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             guard !stopped else { return }
             stopped = true
             watchdog?.cancel()
+            bitrateUpdate?.cancel()
             transport.stop()
         }
     }
@@ -130,6 +136,16 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    func refreshBitrate() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.bitrateUpdate?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.updateEncoderBitrate() }
+            self.bitrateUpdate = work
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(180), execute: work)
+        }
+    }
+
     func updateFPS(_ fps: Int, wifiFPS: Int) async {
         let newCaptureRate: Int? = queue.sync {
             guard !stopped, targetFPS != fps || self.wifiFPS != wifiFPS else { return nil }
@@ -147,18 +163,36 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func updateEncoderRate() {
         guard let encoder else { return }
-        let wifi = transportInUse == .wifi
         let fps = linkFPS
-        let rate = wifi ? 2_600_000 : 4_000_000
         VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: rate))
-        // A peak limit matters most when reconnecting on a busy wireless link.
-        if wifi {
-            _ = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits,
-                                     value: [500_000, 1] as CFArray)
-        } else {
-            _ = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits, value: nil)
+        updateEncoderBitrate()
+    }
+
+    private func updateEncoderBitrate() {
+        guard !stopped, let link = transportInUse else { return }
+        let settings = Settings.shared
+        let wifi = link == .wifi
+        let kbps = wifi ? settings.wifiBitrateKbps : settings.usbBitrateKbps
+        let rate = kbps * 1_000
+        guard appliedBitrate != rate || encoderUsesWiFi != wifi else { return }
+
+        // Some hardware encoders accept a property update after their first
+        // picture but continue to encode at the original rate. Prepare the
+        // new encoder first and keep the existing transport and ACK window.
+        do {
+            let replacement = try makeEncoder(fps: linkFPS, bitrate: rate, wifi: wifi)
+            generation &+= 1
+            inEncoder = 0
+            lastConfig = nil
+            wantsKeyframe = true
+            if let encoder { VTCompressionSessionInvalidate(encoder) }
+            encoder = replacement
+            appliedBitrate = rate
+            encoderUsesWiFi = wifi
+            Log.debug("H.264 \(link.rawValue) target bitrate: \(kbps) kbps")
+        } catch {
+            onError?("Could not apply the H.264 bitrate. \(error.localizedDescription)")
         }
     }
 
@@ -186,7 +220,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         return config
     }
 
-    private func makeEncoder() throws {
+    private func makeEncoder(fps: Int, bitrate: Int, wifi: Bool) throws -> VTCompressionSession {
         var session: VTCompressionSession?
         let hardware = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
         let status = VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height),
@@ -201,18 +235,23 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
             (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel),
-            (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: targetFPS)),
-            (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: targetFPS)),
-            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: 4_000_000))
+            (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps)),
+            (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps)),
+            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
         ]
         for (key, value) in values {
             let result = VTSessionSetProperty(session, key: key, value: value)
             guard result == noErr else { throw H264HostError("Encoder setting \(key): \(result)") }
         }
+        if wifi {
+            // Preserve the 4 Mbps one-second peak at the 2.6 Mbps default.
+            let limits = [(bitrate + 1_400_000) / 8, 1]
+            let status = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+            if status != noErr { Log.debug("H.264 Wi-Fi bitrate limit: \(status)") }
+        }
         let result = VTCompressionSessionPrepareToEncodeFrames(session)
         guard result == noErr else { throw H264HostError("Prepare H.264 encoder: \(result)") }
-        encoder = session
-        Log.info("Mac hardware H.264 encoder ready")
+        return session
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {

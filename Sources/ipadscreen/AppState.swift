@@ -49,6 +49,20 @@ final class AppState: ObservableObject {
     @Published var wifiFPS: Int {
         didSet { Settings.shared.wifiFPS = wifiFPS; onSettingsChanged?() }
     }
+    @Published var usbBitrateKbps: Int {
+        didSet {
+            guard oldValue != usbBitrateKbps else { return }
+            Settings.shared.usbBitrateKbps = usbBitrateKbps
+            onBitrateChanged?()
+        }
+    }
+    @Published var wifiBitrateKbps: Int {
+        didSet {
+            guard oldValue != wifiBitrateKbps else { return }
+            Settings.shared.wifiBitrateKbps = wifiBitrateKbps
+            onBitrateChanged?()
+        }
+    }
     @Published var touchEnabled: Bool {
         didSet { Settings.shared.touchEnabled = touchEnabled; onTouchChanged?() }
     }
@@ -86,6 +100,7 @@ final class AppState: ObservableObject {
     var onStartStop: ((Bool) -> Void)?
     var onRegenerateCode: (() -> Void)?
     var onCodecChanged: (() -> Void)?
+    var onBitrateChanged: (() -> Void)?
     var onTouchChanged: (() -> Void)?
     var onForgetWiFi: (() -> Void)?
 
@@ -95,6 +110,8 @@ final class AppState: ObservableObject {
         useUSB = s.useUSB
         codec = s.codec
         wifiFPS = s.wifiFPS
+        usbBitrateKbps = s.usbBitrateKbps
+        wifiBitrateKbps = s.wifiBitrateKbps
         touchEnabled = s.touchEnabled
         autoQuality = s.autoQuality
         manualQuality = s.quality

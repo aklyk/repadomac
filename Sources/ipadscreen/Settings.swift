@@ -12,6 +12,8 @@ enum ScreenCodec: String, CaseIterable {
 final class Settings {
 
     static let shared = Settings()
+    static let usbBitrateRange = 1_500...12_000  // kbps
+    static let wifiBitrateRange = 800...4_000
 
     /// Called whenever a setting changes. The engine and the UI subscribe.
     var onChange: ((Settings) -> Void)?
@@ -31,6 +33,8 @@ final class Settings {
         static let pairedDevices = "pairedDevices"
         static let codec = "codec"
         static let wifiFPS = "wifiFPS"
+        static let usbBitrate = "usbBitrateKbps"
+        static let wifiBitrate = "wifiBitrateKbps"
         static let touchEnabled = "touchEnabled"
         static let h264Devices = "h264Devices"
     }
@@ -40,6 +44,8 @@ final class Settings {
             Key.fps: 60,
             Key.codec: ScreenCodec.h264.rawValue,
             Key.wifiFPS: 30,
+            Key.usbBitrate: 4_000,
+            Key.wifiBitrate: 2_600,
             Key.touchEnabled: true,
             Key.quality: 0.52,
             Key.autoQuality: true,
@@ -93,6 +99,20 @@ final class Settings {
     var wifiFPS: Int {
         get { read { max(15, min(60, defaults.integer(forKey: Key.wifiFPS))) } }
         set { write { defaults.set(max(15, min(60, newValue)), forKey: Key.wifiFPS) } }
+    }
+
+    var usbBitrateKbps: Int {
+        get { read { clampedBitrate(defaults.integer(forKey: Key.usbBitrate), to: Self.usbBitrateRange) } }
+        set { write { defaults.set(clampedBitrate(newValue, to: Self.usbBitrateRange), forKey: Key.usbBitrate) } }
+    }
+
+    var wifiBitrateKbps: Int {
+        get { read { clampedBitrate(defaults.integer(forKey: Key.wifiBitrate), to: Self.wifiBitrateRange) } }
+        set { write { defaults.set(clampedBitrate(newValue, to: Self.wifiBitrateRange), forKey: Key.wifiBitrate) } }
+    }
+
+    private func clampedBitrate(_ value: Int, to range: ClosedRange<Int>) -> Int {
+        min(range.upperBound, max(range.lowerBound, value))
     }
 
     var touchEnabled: Bool {
