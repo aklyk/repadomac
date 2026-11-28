@@ -1,8 +1,4 @@
-<p align="center">
-  <img src="assets/repadomac/mac.png" alt="RePadoMac icon" width="128">
-</p>
-
-# RePadoMac
+<h1><img src="assets/repadomac/mac.png" alt="RePadoMac icon" width="64" align="absmiddle"> RePadoMac</h1>
 
 **Turn a jailbroken iOS 6 iPad into a second Mac display you can control by touch.**
 
