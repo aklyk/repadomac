@@ -13,7 +13,7 @@ final class Settings {
 
     static let shared = Settings()
     static let usbBitratePresets = [1_500, 2_600, 4_000, 6_000, 8_000, 12_000]  // kbps
-    static let wifiBitratePresets = [800, 1_500, 2_600, 3_200, 4_000]
+    static let wifiBitratePresets = [800, 1_500, 2_600, 3_200, 4_000, 6_000, 8_000, 12_000]
 
     /// Called whenever a setting changes. The engine and the UI subscribe.
     var onChange: ((Settings) -> Void)?
@@ -59,8 +59,7 @@ final class Settings {
 
     // MARK: - Settings
 
-    /// Target frame rate. The iPad 2 takes ~20 ms to decode a frame, so
-    /// anything above 45 has no effect in practice.
+    /// H.264 USB frame rate limit, or target rate for JPEG.
     var fps: Int {
         get { read { defaults.integer(forKey: Key.fps) } }
         set { write { defaults.set(max(1, min(60, newValue)), forKey: Key.fps) } }

@@ -39,13 +39,16 @@ struct MenuBarPanel: View {
             ConnectionPicker(state: state)
             CodecPicker(state: state)
             DisplayPicker(state: state)
-            FPSSlider(state: state)
             if state.codec == .h264 {
-                WiFiRatePicker(state: state)
+                FrameRatePicker("USB FPS limit", limit: $state.targetFPS)
+                FrameRatePicker("Wi-Fi FPS limit", limit: $state.wifiFPS)
                 DisclosureGroup("H.264 bitrate") { H264BitrateControls(state: state) }
                     .font(.system(size: 11))
+                TouchControl(state: state)
+            } else {
+                FPSSlider(state: state)
+                QualityControl(state: state)
             }
-            if state.codec == .jpeg { QualityControl(state: state) } else { TouchControl(state: state) }
             ScaleSlider(state: state)
         }
         .padding(.horizontal, 14)
@@ -163,12 +166,15 @@ struct MainWindow: View {
 
                 Divider()
 
-                FPSSlider(state: state)
                 if state.codec == .h264 {
-                    WiFiRatePicker(state: state)
+                    FrameRatePicker("USB FPS limit", limit: $state.targetFPS)
+                    FrameRatePicker("Wi-Fi FPS limit", limit: $state.wifiFPS)
                     H264BitrateControls(state: state)
+                    TouchControl(state: state)
+                } else {
+                    FPSSlider(state: state)
+                    QualityControl(state: state)
                 }
-                if state.codec == .jpeg { QualityControl(state: state) } else { TouchControl(state: state) }
                 ScaleSlider(state: state)
 
                 Divider()
@@ -403,7 +409,7 @@ struct FPSSlider: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(state.codec == .h264 ? "USB frame rate" : "Frame rate")
+                Text("Frame rate")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -419,22 +425,35 @@ struct FPSSlider: View {
     }
 }
 
-struct WiFiRatePicker: View {
-    @ObservedObject var state: AppState
+struct FrameRatePicker: View {
+    private static let presets = [15, 24, 30, 45, 60]
+    let title: LocalizedStringKey
+    @Binding var limit: Int
+
+    init(_ title: LocalizedStringKey, limit: Binding<Int>) {
+        self.title = title
+        self._limit = limit
+    }
+
+    private var options: [Int] {
+        // Show custom values saved by the previous slider or set on the command line.
+        Self.presets.contains(limit) ? Self.presets : (Self.presets + [limit]).sorted()
+    }
 
     var body: some View {
         HStack {
-            Text("Wi-Fi frame rate")
+            Text(title)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             Spacer()
-            Picker("Wi-Fi frame rate", selection: $state.wifiFPS) {
-                ForEach([15, 24, 30, 45, 60], id: \.self) { rate in
+            Picker(title, selection: $limit) {
+                ForEach(options, id: \.self) { rate in
                     Text("\(rate) fps").tag(rate)
                 }
             }
             .labelsHidden()
             .fixedSize()
+            .help("Maximum H.264 frame rate for this connection")
         }
     }
 }

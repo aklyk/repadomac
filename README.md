@@ -444,10 +444,11 @@ window, in its menu bar panel, or in the panel at the right edge of the iPad
 screen. The panel also accepts a Mac address if Bonjour discovery fails.
 
 - The Mac window reports the active transport, drawn FPS and decode time.
-  Its H.264 controls include an independent Wi-Fi frame rate and a touch
-  input toggle. The defaults are 60 FPS for USB and 30 FPS for Wi-Fi.
+  USB and Wi-Fi have independent H.264 limits of 15, 24, 30, 45, or 60 FPS.
+  The defaults are 60 FPS for USB and 30 FPS for Wi-Fi. The host sends
+  fewer frames when the display content stays still.
   USB has 1.5, 2.6, 4, 6, 8, and 12 Mbps presets (default 4).
-  Wi-Fi has 0.8, 1.5, 2.6, 3.2, and 4 Mbps presets (default 2.6).
+  Wi-Fi has 0.8, 1.5, 2.6, 3.2, 4, 6, 8, and 12 Mbps presets (default 2.6).
   Each is an average encoder target and can be adjusted while streaming.
   Saved slider values from 0.2.1 use the closest preset. The Mac bitrate
   controls work with the 0.2.0 iPad client.

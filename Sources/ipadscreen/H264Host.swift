@@ -197,7 +197,6 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func meetsCadence(_ sample: CMSampleBuffer) -> Bool {
-        guard linkFPS < captureFPS else { return true }
         let pts = sample.presentationTimeStamp.seconds
         guard pts.isFinite else { return true }
         let period = 1.0 / Double(linkFPS)
@@ -212,8 +211,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         config.width = width
         config.height = height
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        // Allow a margin for slightly early refreshes on a 60 Hz display.
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps == 60 ? 120 : fps))
+        // Keep enough samples for the encoder cadence on a 60 Hz display.
+        // In particular, 45 FPS needs three of every four refreshes.
+        let samplingRate = fps > 30 ? 120 : (fps == 24 ? 30 : fps)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(samplingRate))
         config.queueDepth = 3
         config.showsCursor = true
         config.scalesToFit = true
