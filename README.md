@@ -1,7 +1,6 @@
 # RePadoMac
 
-Use a jailbroken iOS 6 iPad as a second display and touch controller for your
-Mac. RePadoMac is a fork of [iPadScreen](https://github.com/demirfirat/ipadScreen).
+Turn a jailbroken iOS 6 iPad into a second display for your Mac.
 
 - Hardware H.264 decoding on ARMv7, with **60 FPS at 1024×768** measured over USB.
 - USB first with paired, encrypted Wi-Fi fallback and separate frame rate and
@@ -13,9 +12,9 @@ Tested on an iPad mini 1 LTE (iPad2,7) with iOS 6.1.3 and an Intel MacBook Pro
 with macOS Sequoia. [Set up H.264](#h264-on-ios-6) or
 [build the Mac and iPad apps](#build-and-install-h264).
 
-## Original JPEG viewer
+## JPEG viewer
 
-The original iPadScreen viewer supports the native JPEG client and Safari.
+JPEG mode works with the native client and Safari.
 
 ```
 virtual display ──► ScreenCaptureKit ──► JPEG ──► TCP (Wi-Fi or USB)
@@ -432,6 +431,8 @@ MIT, see [LICENSE](LICENSE). The bundled libjpeg-turbo has its own
 licenses; see below.
 
 ## Credits
+
+Thanks to Fırat Demir for creating [iPadScreen](https://github.com/demirfirat/ipadScreen).
 
 This software is based in part on the work of the Independent JPEG Group.
 It uses [libjpeg-turbo](https://libjpeg-turbo.org), distributed under the
