@@ -1,13 +1,21 @@
-# iPadScreen
+# RePadoMac
 
-The ARMv7 H.264 build with USB and Wi-Fi is described in the [0.2 setup](#h264-on-ios-6).
-The 1.0.2 quick start below applies to the original JPEG app.
+Use a jailbroken iOS 6 iPad as a second display and touch controller for your
+Mac. RePadoMac is a fork of [iPadScreen](https://github.com/demirfirat/ipadScreen).
 
-Use an old iPad as a second display for your Mac: a real extended desktop you
-drag windows onto, with the mouse and keyboard staying on the Mac.
+- Hardware H.264 decoding on ARMv7, with **60 FPS at 1024×768** measured over USB.
+- USB first with paired, encrypted Wi-Fi fallback and separate frame rate and
+  bitrate settings for each connection.
+- Switch between the MacBook screen and the virtual display from the iPad.
+- Touch gestures, native iPad keyboard, shortcut keys and optional text clipboard sync.
 
-It was written for an iPad 2 on iOS 6.1.3. Sidecar needs iPadOS 13, and Duet
-and Luna need iOS 10 or later, so none of them run on it.
+Tested on an iPad mini 1 LTE (iPad2,7) with iOS 6.1.3 and an Intel MacBook Pro
+with macOS Sequoia. [Set up H.264](#h264-on-ios-6) or
+[build the Mac and iPad apps](#build-and-install-h264).
+
+## Original JPEG viewer
+
+The original iPadScreen viewer supports the native JPEG client and Safari.
 
 ```
 virtual display ──► ScreenCaptureKit ──► JPEG ──► TCP (Wi-Fi or USB)
@@ -23,10 +31,10 @@ There are two ways to view the stream on the iPad:
   an MJPEG stream (`multipart/x-mixed-replace`) and runs no JavaScript, so it
   works even in iOS 6 Safari.
 
-## Quick start
+### JPEG quick start
 
 Uses the prebuilt files from the
-[latest release](https://github.com/demirfirat/ipadScreen/releases/latest).
+[upstream JPEG release](https://github.com/demirfirat/ipadScreen/releases/tag/v1.0.2).
 Steps marked **(manual)** need a person at the Mac or the iPad; the rest are
 commands. Each step ends with how to check it worked.
 
@@ -486,7 +494,7 @@ also accept a Mac address if Bonjour discovery fails.
   invalidates Wi-Fi pairing. To pair again, switch to USB first and connect
   the cable.
 
-### Build and install
+### Build and install H.264
 
 - Run `./package.sh --adhoc --native` and copy `build/iPadScreen.app` to
   Applications as **iPadScreen H.264.app**. Omit `--native` for a universal
