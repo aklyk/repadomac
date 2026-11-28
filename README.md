@@ -453,9 +453,15 @@ also accept a Mac address if Bonjour discovery fails.
   Saved slider values from 0.2.1 use the closest preset. The Mac bitrate
   controls work with the 0.2.0 iPad client.
 - Swipe inward from the iPad's right edge, slide to a radial menu action
-  and lift to select it. Lift near the centre to close the menu. The four
-  actions toggle the keyboard, toggle the extra keys, open iPad settings
-  and disconnect or reconnect. The settings include live diagnostics.
+  and lift to select it. Lift near the centre to close the menu. The menu
+  can toggle the keyboard or the extra keys, open iPad settings, and
+  disconnect or reconnect. The settings include live diagnostics.
+- With an active built-in display, the MacBook sector switches the stream
+  to that display. The Virtual sector returns to the virtual display.
+  This selection applies to the current streaming session. The 16:10
+  built-in picture is scaled to 1024×640 for transmission. The existing
+  cable or Wi-Fi connection stays open. Touch input follows the source
+  after the iPad presents its first new frame.
 - A tap on an editable Mac field opens the iPad's native keyboard when
   the host can identify the field through Accessibility. The extra keys
   work with the keyboard open or closed. The panel closes when you hide

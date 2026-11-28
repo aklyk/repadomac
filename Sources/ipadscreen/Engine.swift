@@ -48,7 +48,7 @@ final class Engine {
         }
 
         // Is the saved selection still valid?
-        let saved = Settings.shared.displayID
+        let saved = isRunning ? currentDisplay?.displayID ?? Settings.shared.displayID : Settings.shared.displayID
         if saved != 0, displays.contains(where: { $0.displayID == saved }) {
             state?.selectedDisplayID = saved
         } else if let auto = pickDefaultDisplay() {
@@ -83,6 +83,7 @@ final class Engine {
             throw EngineError.noDisplay
         }
         currentDisplay = display
+        state?.selectedDisplayID = display.displayID
 
         // With no explicit scale, bring a HiDPI display down to its logical size.
         var scale = settings.scale
@@ -167,7 +168,9 @@ final class Engine {
 
     private func startH264(display: SCDisplay, scale: Double) async throws {
         let settings = Settings.shared
-        let host = H264Host(display: display, scale: scale, fps: settings.fps, wifiFPS: settings.wifiFPS,
+        let virtualDisplayID = isVirtualDisplay(display) ? display.displayID : pickDefaultDisplay()?.displayID
+        let host = H264Host(display: display, virtualDisplayID: virtualDisplayID, scale: scale,
+                            fps: settings.fps, wifiFPS: settings.wifiFPS,
                             usbPreferred: settings.useUSB, touchEnabled: settings.touchEnabled, device: usbDevice)
         h264 = host
         host.onLink = { [weak self, weak host] link in
@@ -182,6 +185,12 @@ final class Engine {
             Task { @MainActor in
                 guard let self, let host, self.h264 === host else { return }
                 self.setLinkMode(preferred ? .usb : .wifi)
+            }
+        }
+        host.onDisplayRequest = { [weak self, weak host] target in
+            Task { @MainActor in
+                guard let self, let host else { return }
+                await self.switchRemoteDisplay(to: target, host: host, preferredVirtual: virtualDisplayID)
             }
         }
         host.onStats = { [weak self, weak host] fps, decode, mbps in
@@ -206,12 +215,42 @@ final class Engine {
             }
         }
         do { try await host.start() } catch { h264 = nil; throw error }
-        state?.frameSize = CGSize(width: host.width, height: host.height)
+        state?.frameSize = host.frameSize
         state?.connection = settings.useUSB ? .usb : .wifi
         state?.h264Paired = settings.hasH264Pairing
         state?.isRunning = true
         state?.statusText = ""
         isRunning = true
+    }
+
+    private func switchRemoteDisplay(to target: RemoteDisplaySource, host: H264Host,
+                                     preferredVirtual: CGDirectDisplayID?) async {
+        guard h264 === host, isRunning, !transitioning else {
+            host.rejectDisplaySwitch()
+            return
+        }
+        do {
+            let available = try await ScreenCaptureEngine.availableDisplays().filter {
+                CGDisplayIsActive($0.displayID) != 0
+            }
+            let virtual = available.first { $0.displayID == preferredVirtual && isVirtualDisplay($0) }
+                ?? available.first(where: isVirtualDisplay)
+            let builtIn = available.first { CGDisplayIsBuiltin($0.displayID) != 0 }
+            guard let display = target == .builtIn ? builtIn : virtual, h264 === host else {
+                host.rejectDisplaySwitch()
+                return
+            }
+            let scale = target == .builtIn ? 1 : Settings.shared.scale
+            let size = try await host.switchDisplay(display, scale: scale, virtualDisplayID: virtual?.displayID)
+            guard h264 === host else { return }
+            currentDisplay = display
+            state?.selectedDisplayID = display.displayID
+            state?.frameSize = size
+            state?.statusText = ""
+        } catch {
+            host.rejectDisplaySwitch()
+            Log.error("Could not switch the H.264 source: \(error.localizedDescription)")
+        }
     }
 
     func stopBeforeQuit() {

@@ -10,16 +10,39 @@ struct H264HostError: LocalizedError {
 }
 
 final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
-    let width: Int
-    let height: Int
+    private struct CaptureSource {
+        let display: SCDisplay
+        let width: Int
+        let height: Int
 
-    private let display: SCDisplay
+        init(_ display: SCDisplay, scale: Double) {
+            self.display = display
+            let clamped = min(scale, 1024.0 / Double(display.width), 768.0 / Double(display.height))
+            width = max(2, evenDimension(Double(display.width) * clamped))
+            height = max(2, evenDimension(Double(display.height) * clamped))
+        }
+
+        var size: CGSize { CGSize(width: width, height: height) }
+        var isBuiltIn: Bool { CGDisplayIsBuiltin(display.displayID) != 0 }
+    }
+
+    private struct PendingCapture {
+        let stream: SCStream
+        let fps: Int
+        var firstPicture: CMSampleBuffer?
+        var error: Error?
+    }
+
+    var frameSize: CGSize { queue.sync { source.size } }
+
+    private var source: CaptureSource
     private let queue: DispatchQueue
     private let transport: H264Transport
     private let mouse: MouseInput
     private let keyboard = RemoteKeyboard()
     private let clipboard: RemoteClipboard
     private var capture: SCStream?
+    private var pendingCapture: PendingCapture?
     private var encoder: VTCompressionSession?
     private var watchdog: DispatchSourceTimer?
     private var generation: UInt = 1
@@ -33,6 +56,13 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stopped = false
     private var touchEnabled: Bool
     private var remoteControls = false
+    private var virtualDisplayID: CGDirectDisplayID?
+    private var displayControls = false
+    private var changingDisplay = false
+    private var displayRevision: UInt32 = 0
+    private var displayToPresent: UInt32 = 0
+    private var publishedDisplayFlags: UInt8?
+    private var inputBlocked: Bool { changingDisplay || displayToPresent != 0 }
     private var controlEpoch: UInt = 0
     private var focusRevision: UInt = 0
     private var transportInUse: AppState.Connection?
@@ -56,16 +86,16 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     var onLink: ((AppState.Connection?) -> Void)?
     var onModeRequest: ((Bool) -> Void)?
+    var onDisplayRequest: ((RemoteDisplaySource) -> Void)?
     var onStats: ((Double, Double, Double) -> Void)?
     var onError: ((String) -> Void)?
     var onCaptureStopped: ((String) -> Void)?
 
     @MainActor
-    init(display: SCDisplay, scale: Double, fps: Int, wifiFPS: Int, usbPreferred: Bool, touchEnabled: Bool, device: String?) {
-        self.display = display
-        let clamped = min(scale, 1024.0 / Double(display.width), 768.0 / Double(display.height))
-        width = max(2, evenDimension(Double(display.width) * clamped))
-        height = max(2, evenDimension(Double(display.height) * clamped))
+    init(display: SCDisplay, virtualDisplayID: CGDirectDisplayID?, scale: Double, fps: Int, wifiFPS: Int,
+         usbPreferred: Bool, touchEnabled: Bool, device: String?) {
+        source = CaptureSource(display, scale: scale)
+        self.virtualDisplayID = virtualDisplayID
         targetFPS = fps
         self.wifiFPS = wifiFPS
         self.touchEnabled = touchEnabled
@@ -83,11 +113,13 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func start() async throws {
         let bitrate = Settings.shared.usbBitrateKbps * 1_000
-        encoder = try makeEncoder(fps: targetFPS, bitrate: bitrate, wifi: false)
-        appliedBitrate = bitrate
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let capture = SCStream(filter: filter, configuration: configuration(fps: captureFPS), delegate: self)
-        self.capture = capture
+        let (capture, size, fps) = try queue.sync {
+            encoder = try makeEncoder(for: source, fps: targetFPS, bitrate: bitrate, wifi: false)
+            appliedBitrate = bitrate
+            let capture = makeCapture(for: source, fps: captureFPS)
+            self.capture = capture
+            return (capture, source.size, targetFPS)
+        }
         do {
             try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await capture.startCapture()
@@ -101,16 +133,109 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         timer.setEventHandler { [weak self] in self?.tick() }
         watchdog = timer
         timer.resume()
-        Log.info("H.264 capture \(width)×\(height) @ \(targetFPS) fps")
+        Log.info("H.264 capture \(Int(size.width))×\(Int(size.height)) @ \(fps) fps")
     }
 
     func stop() async {
         stopTransport()
-        try? await capture?.stopCapture()
-        capture = nil
-        queue.sync {
+        let oldCapture = queue.sync {
+            let oldCapture = capture
+            capture = nil
             if let encoder { VTCompressionSessionInvalidate(encoder) }
             encoder = nil
+            return oldCapture
+        }
+        try? await oldCapture?.stopCapture()
+    }
+
+    /// Prepare capture before retiring the old source. Transport, pairing, and
+    /// clipboard state belong to the host and stay live throughout the switch.
+    func switchDisplay(_ display: SCDisplay, scale: Double, virtualDisplayID: CGDirectDisplayID?) async throws -> CGSize {
+        let next = CaptureSource(display, scale: scale)
+        let candidate: SCStream? = try queue.sync {
+            guard !stopped, changingDisplay, pendingCapture == nil else {
+                throw H264HostError("A display switch is unavailable.")
+            }
+            self.virtualDisplayID = virtualDisplayID
+            if source.display.displayID == display.displayID, source.size == next.size {
+                changingDisplay = false
+                publishDisplayState(force: true)
+                return nil
+            }
+            let stream = makeCapture(for: next, fps: captureFPS)
+            pendingCapture = PendingCapture(stream: stream, fps: captureFPS)
+            return stream
+        }
+        guard let candidate else { return next.size }
+
+        let previous: SCStream?
+        let updatedConfiguration: SCStreamConfiguration?
+        do {
+            try candidate.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            try await candidate.startCapture()
+            try await waitForPicture(from: candidate)
+            (previous, updatedConfiguration) = try queue.sync {
+                guard !stopped, let pending = pendingCapture, pending.stream === candidate else {
+                    throw H264HostError("The display switch ended with the stream.")
+                }
+                if let error = pending.error { throw error }
+                let wifi = transportInUse == .wifi
+                let rate = (wifi ? Settings.shared.wifiBitrateKbps : Settings.shared.usbBitrateKbps) * 1_000
+                let replacement = try makeEncoder(for: next, fps: linkFPS, bitrate: rate, wifi: wifi)
+
+                let previous = capture
+                capture = candidate
+                pendingCapture = nil
+                source = next
+                mouse.useDisplay(display.displayID)
+                invalidateFocusCheck()
+                replaceEncoder(replacement, bitrate: rate, wifi: wifi)
+                nextPictureTime = -.infinity
+                changingDisplay = false
+                if displayControls {
+                    displayRevision &+= 1
+                    if displayRevision == 0 { displayRevision = 1 }
+                    displayToPresent = displayRevision
+                    publishDisplayState(force: true)
+                }
+                if let picture = pending.firstPicture, let image = picture.imageBuffer {
+                    encode(picture, image: image, firstPictureOfSource: true)
+                }
+                let update = pending.fps == captureFPS ? nil : configuration(for: next, fps: captureFPS)
+                return (previous, update)
+            }
+        } catch {
+            queue.sync { if pendingCapture?.stream === candidate { pendingCapture = nil } }
+            try? await candidate.stopCapture()
+            throw error
+        }
+        if let updatedConfiguration { try? await candidate.updateConfiguration(updatedConfiguration) }
+        try? await previous?.stopCapture()
+        Log.info("H.264 source \(next.isBuiltIn ? "MacBook" : "virtual") \(next.width)×\(next.height)")
+        return next.size
+    }
+
+    private func waitForPicture(from stream: SCStream) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            let ready = try queue.sync {
+                guard !stopped, let pending = pendingCapture, pending.stream === stream else {
+                    throw H264HostError("The display switch ended with the stream.")
+                }
+                if let error = pending.error { throw error }
+                return pending.firstPicture != nil
+            }
+            if ready { return }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        throw H264HostError("The selected display did not produce a frame.")
+    }
+
+    func rejectDisplaySwitch() {
+        queue.async { [weak self] in
+            guard let self, self.changingDisplay else { return }
+            self.changingDisplay = false
+            self.publishDisplayState(force: true, failed: true)
         }
     }
 
@@ -161,17 +286,18 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func updateFPS(_ fps: Int, wifiFPS: Int) async {
-        let newCaptureRate: Int? = queue.sync {
+        let update: (SCStream, SCStreamConfiguration)? = queue.sync {
             guard !stopped, targetFPS != fps || self.wifiFPS != wifiFPS else { return nil }
             let oldCaptureRate = captureFPS
             targetFPS = fps
             self.wifiFPS = wifiFPS
             nextPictureTime = -.infinity
             updateEncoderRate()
-            return oldCaptureRate == captureFPS ? nil : captureFPS
+            guard oldCaptureRate != captureFPS, let capture else { return nil }
+            return (capture, configuration(for: source, fps: captureFPS))
         }
-        if let newCaptureRate, let capture {
-            try? await capture.updateConfiguration(configuration(fps: newCaptureRate))
+        if let (capture, configuration) = update {
+            try? await capture.updateConfiguration(configuration)
         }
     }
 
@@ -195,19 +321,23 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         // picture but continue to encode at the original rate. Prepare the
         // new encoder first and keep the existing transport and ACK window.
         do {
-            let replacement = try makeEncoder(fps: linkFPS, bitrate: rate, wifi: wifi)
-            generation &+= 1
-            inEncoder = 0
-            lastConfig = nil
-            wantsKeyframe = true
-            if let encoder { VTCompressionSessionInvalidate(encoder) }
-            encoder = replacement
-            appliedBitrate = rate
-            encoderUsesWiFi = wifi
+            let replacement = try makeEncoder(for: source, fps: linkFPS, bitrate: rate, wifi: wifi)
+            replaceEncoder(replacement, bitrate: rate, wifi: wifi)
             Log.debug("H.264 \(link.rawValue) target bitrate: \(kbps) kbps")
         } catch {
             onError?("Could not apply the H.264 bitrate. \(error.localizedDescription)")
         }
+    }
+
+    private func replaceEncoder(_ replacement: VTCompressionSession, bitrate: Int, wifi: Bool) {
+        generation &+= 1
+        inEncoder = 0
+        lastConfig = nil
+        wantsKeyframe = true
+        if let encoder { VTCompressionSessionInvalidate(encoder) }
+        encoder = replacement
+        appliedBitrate = bitrate
+        encoderUsesWiFi = wifi
     }
 
     private func meetsCadence(_ sample: CMSampleBuffer) -> Bool {
@@ -220,10 +350,15 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         return true
     }
 
-    private func configuration(fps: Int) -> SCStreamConfiguration {
+    private func makeCapture(for source: CaptureSource, fps: Int) -> SCStream {
+        SCStream(filter: SCContentFilter(display: source.display, excludingWindows: []),
+                 configuration: configuration(for: source, fps: fps), delegate: self)
+    }
+
+    private func configuration(for source: CaptureSource, fps: Int) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
-        config.width = width
-        config.height = height
+        config.width = source.width
+        config.height = source.height
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         // Keep enough samples for the encoder cadence on a 60 Hz display.
         // In particular, 45 FPS needs three of every four refreshes.
@@ -235,10 +370,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         return config
     }
 
-    private func makeEncoder(fps: Int, bitrate: Int, wifi: Bool) throws -> VTCompressionSession {
+    private func makeEncoder(for source: CaptureSource, fps: Int, bitrate: Int, wifi: Bool) throws -> VTCompressionSession {
         var session: VTCompressionSession?
         let hardware = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
-        let status = VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height),
+        let status = VTCompressionSessionCreate(allocator: nil, width: Int32(source.width), height: Int32(source.height),
             codecType: kCMVideoCodecType_H264, encoderSpecification: hardware, imageBufferAttributes: nil,
             compressedDataAllocator: nil, outputCallback: { context, tag, status, _, sample in
                 guard let context, let tag else { return }
@@ -273,9 +408,18 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         guard type == .screen, let image = sample.imageBuffer else { return }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
            let raw = attachments.first?[.status] as? Int, raw != SCFrameStatus.complete.rawValue { return }
+        if stream === pendingCapture?.stream {
+            pendingCapture?.firstPicture = sample
+        } else if stream === capture {
+            encode(sample, image: image)
+        }
+    }
+
+    private func encode(_ sample: CMSampleBuffer, image: CVImageBuffer, firstPictureOfSource: Bool = false) {
         captured += 1
         guard clientReady, let encoder, meetsCadence(sample) else { return }
-        guard inEncoder < 3, inEncoder + unacknowledged.count < outstandingLimit else { throttled += 1; return }
+        guard firstPictureOfSource || (inEncoder < 3 && inEncoder + unacknowledged.count < outstandingLimit)
+        else { throttled += 1; return }
         let frameProperties = wantsKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         wantsKeyframe = false
         inEncoder += 1
@@ -286,8 +430,15 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        Log.error("H.264 capture stopped: \(error.localizedDescription)")
-        onCaptureStopped?(error.localizedDescription)
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            if stream === self.pendingCapture?.stream {
+                self.pendingCapture?.error = error
+            } else if stream === self.capture {
+                Log.error("H.264 capture stopped: \(error.localizedDescription)")
+                self.onCaptureStopped?(error.localizedDescription)
+            }
+        }
     }
 
     private func handleEncoded(_ sample: CMSampleBuffer?, status: OSStatus, epoch: UInt) {
@@ -303,7 +454,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         if keyframe, let exts = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Data],
            let avcc = exts["avcC"], avcc != lastConfig {
             lastConfig = avcc
-            let header = H264Wire.be(UInt16(width)) + H264Wire.be(UInt16(height))
+            let header = H264Wire.be(UInt16(source.width)) + H264Wire.be(UInt16(source.height))
             sentBytes += transport.send(0x48, header + avcc)     // H
         }
         guard lastConfig != nil else { wantsKeyframe = true; return }
@@ -326,6 +477,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         transportInUse = link
         controlEpoch &+= 1
         remoteControls = false
+        displayControls = false
+        displayToPresent = 0
+        publishedDisplayFlags = nil
         invalidateFocusCheck()
         announceRemoteControls()
         wantsKeyframe = true
@@ -361,7 +515,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             decodeMS = decode
             Log.debug("iPad \(stats)")
         case 0x54, 0x52, 0x57, 0x5a:
-            if touchEnabled {
+            if touchEnabled && !inputBlocked {
                 if type == 0x52 || (type == 0x54 && data.first == 0) { invalidateFocusCheck() }
                 mouse.handle(type, data)
             }
@@ -387,6 +541,39 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func handleDisplayControl(_ data: Data) {
+        if data.isEmpty {
+            displayControls = true
+            publishDisplayState(force: true)
+        } else if displayControls, data.count == 4, displayToPresent != 0,
+                  H264Wire.number(data) == displayToPresent {
+            displayToPresent = 0
+            publishDisplayState(force: true)
+            Log.debug("iPad displayed the selected source")
+        } else if displayControls, !inputBlocked, data.count == 1,
+                  let target = data.first.flatMap(RemoteDisplaySource.init(rawValue:)),
+                  let onDisplayRequest {
+            changingDisplay = true
+            mouse.releaseButton()
+            invalidateFocusCheck()
+            onDisplayRequest(target)
+        }
+    }
+
+    private func publishDisplayState(force: Bool = false, failed: Bool = false) {
+        guard displayControls, !changingDisplay else { return }
+        if displayToPresent != 0 && !force { return }
+        var activeDisplays = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        let foundDisplays = CGGetActiveDisplayList(UInt32(activeDisplays.count), &activeDisplays, &count) == .success
+        let hasBuiltIn = foundDisplays && activeDisplays.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) != 0 }
+        let hasVirtual = virtualDisplayID.map { CGDisplayIsActive($0) != 0 } ?? false
+        let flags: UInt8 = (hasBuiltIn ? 1 : 0) | (hasVirtual ? 2 : 0) | (source.isBuiltIn ? 4 : 0)
+        guard force || publishedDisplayFlags != flags else { return }
+        publishedDisplayFlags = flags
+        transport.send(RemoteControlRecord.display, Data([flags | (failed ? 8 : 0)]) + H264Wire.be(displayToPresent))
+    }
+
     private func controlInput(_ type: UInt8, _ data: Data) {
         if type == RemoteControlRecord.capabilities, data == Data([RemoteControlRecord.version]) {
             remoteControls = true
@@ -394,13 +581,17 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         guard remoteControls else { return }
+        if type == RemoteControlRecord.display {
+            handleDisplayControl(data)
+            return
+        }
         if type == RemoteControlRecord.clipboard {
             guard Settings.shared.clipboardSyncEnabled else { return }
             let epoch = controlEpoch
             DispatchQueue.main.async { [clipboard] in clipboard.receive(data, epoch: epoch) }
             return
         }
-        guard touchEnabled else { return }
+        guard touchEnabled, !inputBlocked else { return }
         switch type {
         case RemoteControlRecord.key:
             keyboard.key(data)
@@ -434,6 +625,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func tick() {
         guard !stopped else { return }
+        publishDisplayState()
         heartbeats += 1
         transport.tick(sendHeartbeat: heartbeats.isMultiple(of: 2))
         let mbps = Double(sentBytes) * 8 / 1_000_000

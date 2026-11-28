@@ -22,6 +22,7 @@ static const uint16_t WiFiPort = 19778;
 static const uint32_t MaxPacket = 1000070;
 enum { PictureQueueDepth = 3 };
 enum { RemoteControlVersion = 1, MaxClipboardBytes = 128 * 1024, MaxKeyboardBytes = 4096 };
+enum { DisplayBuiltInAvailable = 1, DisplayVirtualAvailable = 2, DisplayShowingBuiltIn = 4, DisplaySwitchFailed = 8 };
 
 static BOOL readAll(int fd, void *buffer, size_t count) {
     uint8_t *p = buffer;
@@ -152,6 +153,10 @@ static int dialWiFi(NSString *host) {
     NSString *_deviceID, *_key, *_pairedHost, *_manualHost, *_discoveredHost;
     BOOL _preferredUSB, _currentUSB, _modeRequested, _suspended;
     BOOL _remoteControls, _clipboardEnabled;
+    BOOL _waitingForDisplay;
+    uint8_t _displayFlags;
+    uint32_t _displayPresented, _displayToPresent;
+    unsigned _displayPresentationEpoch;
     BOOL _clipboardTracked, _applyingClipboard;
     NSInteger _pasteboardChangeCount;
     uint32_t _focusRequest;
@@ -412,9 +417,11 @@ static int dialWiFi(NSString *host) {
         _focusRequest++;
         _remoteControls = NO;
         _clipboardEnabled = NO;
+        [self resetDisplayControl];
     });
     uint8_t controls = RemoteControlVersion;
     [self send:'c' bytes:&controls length:1 epoch:epoch];
+    [self send:'d' bytes:NULL length:0 epoch:epoch];
 
     [self receiveFrames:fd channel:channel epoch:epoch];
     [_socketLock lock];
@@ -432,6 +439,7 @@ static int dialWiFi(NSString *host) {
             _label.hidden = NO;
             _remoteControls = NO;
             _clipboardEnabled = NO;
+            [self resetDisplayControl];
             [self hideRemoteKeyboard];
             [self setRemoteKeysVisible:NO];
         }
@@ -514,6 +522,18 @@ static int dialWiFi(NSString *host) {
                 [self applyHostMode:bytes[0] == 0];
                 continue;
             }
+            if (kind == 'd' && size == 5) {
+                uint32_t marker = read32(bytes + 1);
+                if (marker) {
+                    [_frameLock lock];
+                    [self discardPictures];
+                    _displayToPresent = marker;
+                    _displayPresentationEpoch = epoch;
+                    [_frameLock unlock];
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{ [self remoteRecord:kind data:payload epoch:epoch]; });
+                continue;
+            }
             if ((kind == 'c' && size == 2 && bytes[0] == RemoteControlVersion) ||
                 (kind == 'f' && size == 4) || (kind == 'p' && size <= MaxClipboardBytes)) {
                 dispatch_async(dispatch_get_main_queue(), ^{ [self remoteRecord:kind data:payload epoch:epoch]; });
@@ -549,9 +569,15 @@ static int dialWiFi(NSString *host) {
     }
     [decoder release];
     [_frameLock lock];
+    [self discardPictures];
+    _displayToPresent = 0;
+    [_frameLock unlock];
+}
+
+// Called with _frameLock held.
+- (void)discardPictures {
     while (_pictureCount) CVPixelBufferRelease([self takePicture]);
     _primed = NO;
-    [_frameLock unlock];
 }
 
 - (void)decoder:(H264Decoder *)decoder didDecode:(CVPixelBufferRef)buffer {
@@ -579,11 +605,15 @@ static int dialWiFi(NSString *host) {
     _refreshes++;
     [_frameLock lock];
     CVPixelBufferRef buffer = NULL;
+    uint32_t presentation = 0;
+    unsigned presentationEpoch = 0;
     if (!_pictureCount) {
         _primed = NO;
     } else if (_primed || _pictureCount > 1 || now - _firstArrival >= 0.024) {
         _primed = YES;
         buffer = [self takePicture];
+        presentation = _displayToPresent;
+        presentationEpoch = _displayPresentationEpoch;
     }
     [_frameLock unlock];
     if (buffer) {
@@ -591,6 +621,7 @@ static int dialWiFi(NSString *host) {
             _shown++;
             _drawTotal += CFAbsoluteTimeGetCurrent() - now;
             _label.hidden = YES;
+            if (presentation) [self displayedSource:presentation epoch:presentationEpoch];
 #if IPS_H264_TOUCH_PROBE
             if (!_probeScheduled) {
                 _probeScheduled = YES;
@@ -651,6 +682,9 @@ static int dialWiFi(NSString *host) {
 }
 
 - (void)enqueue:(uint8_t)type data:(NSData *)data {
+    if (_waitingForDisplay &&
+        (type == 'T' || type == 'R' || type == 'W' || type == 'Z' ||
+         type == 'f' || type == 'g' || type == 'k' || type == 't')) return;
     [_socketLock lock];
     unsigned epoch = _epoch;
     BOOL available = _socket >= 0;
@@ -675,7 +709,19 @@ static int dialWiFi(NSString *host) {
             else _pasteboardChangeCount = [UIPasteboard generalPasteboard].changeCount;
         }
         _clipboardTracked = _clipboardEnabled;
-    } else if (kind == 'f' && _remoteControls && !_panel.isOpen &&
+    } else if (kind == 'd') {
+        const uint8_t *bytes = data.bytes;
+        uint32_t marker = read32(bytes + 1);
+        _displayFlags = bytes[0];
+        _waitingForDisplay = marker && marker != _displayPresented;
+        [self updateDisplayMenu];
+        if (_displayFlags & DisplaySwitchFailed) {
+            UIAlertView *alert = [[[UIAlertView alloc] initWithTitle:@"Display unavailable"
+                message:@"The Mac could not start capturing that display." delegate:nil
+                cancelButtonTitle:@"OK" otherButtonTitles:nil] autorelease];
+            [alert show];
+        }
+    } else if (kind == 'f' && _remoteControls && !_waitingForDisplay && !_panel.isOpen &&
                read32(data.bytes) == _focusRequest && [UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
         [_keyboard becomeFirstResponder];
     } else if (kind == 'p' && _clipboardEnabled) {
@@ -687,6 +733,31 @@ static int dialWiFi(NSString *host) {
         _pasteboardChangeCount = pasteboard.changeCount;
         _applyingClipboard = NO;
     }
+}
+
+- (void)resetDisplayControl {
+    _waitingForDisplay = NO;
+    _displayFlags = 0;
+    _displayPresented = 0;
+    [self updateDisplayMenu];
+}
+
+- (void)updateDisplayMenu {
+    _wheel.showingMacBook = (_displayFlags & DisplayShowingBuiltIn) != 0;
+    uint8_t alternative = _wheel.showingMacBook ? DisplayVirtualAvailable : DisplayBuiltInAvailable;
+    _wheel.offersDisplaySwitch = !_waitingForDisplay && (_displayFlags & alternative) != 0;
+}
+
+- (void)displayedSource:(uint32_t)marker epoch:(unsigned)epoch {
+    [_frameLock lock];
+    if (_displayToPresent == marker && _displayPresentationEpoch == epoch) _displayToPresent = 0;
+    [_frameLock unlock];
+    if (![self hasEpoch:epoch]) return;
+    _displayPresented = marker;
+    _waitingForDisplay = NO;
+    [self updateDisplayMenu];
+    uint32_t networkMarker = htonl(marker);
+    dispatch_async(_input, ^{ [self send:'d' bytes:&networkMarker length:sizeof(networkMarker) epoch:epoch]; });
 }
 
 - (void)pasteboardChanged:(NSNotification *)notification {
@@ -732,6 +803,16 @@ static int dialWiFi(NSString *host) {
             [self setRemoteKeysVisible:NO];
             [_panel open];
             break;
+        case IPSRemoteMenuDisplay: {
+            if (!_wheel.offersDisplaySwitch) break;
+            uint8_t target = _wheel.showingMacBook ? 0 : 1;
+            [self hideRemoteKeyboard];
+            [self setRemoteKeysVisible:NO];
+            _waitingForDisplay = YES;
+            [self updateDisplayMenu];
+            [self enqueue:'d' data:[NSData dataWithBytes:&target length:1]];
+            break;
+        }
         case IPSRemoteMenuDisconnect:
             if (_wheel.disconnected) {
                 [self settingsPanelDidRequestReconnect];
@@ -741,6 +822,7 @@ static int dialWiFi(NSString *host) {
             [self setRemoteKeysVisible:NO];
             _clipboardEnabled = _clipboardTracked = NO;
             _remoteControls = NO;
+            [self resetDisplayControl];
             [_socketLock lock];
             _suspended = YES;
             if (_socket >= 0) shutdown(_socket, SHUT_RDWR);
@@ -822,14 +904,14 @@ static int dialWiFi(NSString *host) {
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)r shouldReceiveTouch:(UITouch *)touch {
-    return !_panel.isOpen && ![touch.view isDescendantOfView:_panel] &&
+    return !_waitingForDisplay && !_panel.isOpen && ![touch.view isDescendantOfView:_panel] &&
         ![touch.view isDescendantOfView:_keys] && ![touch.view isDescendantOfView:_wheel];
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)r {
     CGPoint point = [r isKindOfClass:[IPSRemoteGestures class]] ?
         [(IPSRemoteGestures *)r remotePoint] : [r locationInView:_video];
-    return !_panel.isOpen && CGRectContainsPoint([_video videoRect], point);
+    return !_waitingForDisplay && !_panel.isOpen && CGRectContainsPoint([_video videoRect], point);
 }
 
 - (void)coordinates:(CGPoint)point into:(uint8_t *)out {

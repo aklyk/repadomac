@@ -81,8 +81,13 @@ final class AppState: ObservableObject {
 
     // Display selection
     @Published var availableDisplays: [DisplayInfo] = []
-    @Published var selectedDisplayID: UInt32 = 0 {
-        didSet { Settings.shared.displayID = selectedDisplayID; onDisplayChanged?() }
+    @Published var selectedDisplayID: UInt32 = 0
+
+    func chooseDisplay(_ id: UInt32) {
+        guard selectedDisplayID != id else { return }
+        selectedDisplayID = id
+        Settings.shared.displayID = id
+        onDisplayChanged?()
     }
 
     struct DisplayInfo: Identifiable, Hashable {

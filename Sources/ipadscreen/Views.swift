@@ -395,7 +395,7 @@ struct DisplayPicker: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
-            Picker("", selection: $state.selectedDisplayID) {
+            Picker("", selection: Binding(get: { state.selectedDisplayID }, set: { state.chooseDisplay($0) })) {
                 ForEach(state.availableDisplays) { display in
                     Text(display.label).tag(display.id)
                 }

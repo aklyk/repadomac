@@ -93,7 +93,7 @@ static void line(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y
     CGContextAddLineToPoint(ctx, x2, y2);
 }
 
-static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconnected) {
+static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconnected, BOOL showingMacBook) {
     CGContextSaveGState(ctx);
     CGContextTranslateCTM(ctx, point.x, point.y);
     CGContextSetLineWidth(ctx, 2);
@@ -138,6 +138,17 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
             CGContextAddArc(ctx, 0, 1, 10, -M_PI / 4, 5 * M_PI / 4, 0);
             line(ctx, 0, -11, 0, 0);
             break;
+        case IPSRemoteMenuDisplay:
+            CGContextAddRect(ctx, CGRectMake(-12, -10, 24, 15));
+            if (showingMacBook) {
+                line(ctx, 0, 5, 0, 10);
+                line(ctx, -5, 10, 5, 10);
+            } else {
+                line(ctx, -12, 5, -16, 9);
+                line(ctx, -16, 9, 16, 9);
+                line(ctx, 16, 9, 12, 5);
+            }
+            break;
     }
     CGContextStrokePath(ctx);
     CGContextRestoreGState(ctx);
@@ -147,15 +158,29 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
 @property (nonatomic) CGPoint anchor;
 @property (nonatomic) NSInteger selection;
 @property (nonatomic) BOOL disconnected;
+@property (nonatomic) BOOL offersDisplaySwitch;
+@property (nonatomic) BOOL showingMacBook;
+- (NSUInteger)actionCount;
+- (IPSRemoteMenuAction)actionAtIndex:(NSUInteger)index;
 @end
 
 @implementation IPSWheelDrawing
 @synthesize anchor = _anchor, selection = _selection, disconnected = _disconnected;
+@synthesize offersDisplaySwitch = _offersDisplaySwitch, showingMacBook = _showingMacBook;
+- (NSUInteger)actionCount { return self.offersDisplaySwitch ? 5 : 4; }
+
+- (IPSRemoteMenuAction)actionAtIndex:(NSUInteger)index {
+    const IPSRemoteMenuAction actions[] = {IPSRemoteMenuKeyboard, IPSRemoteMenuKeys, IPSRemoteMenuDisplay,
+                                           IPSRemoteMenuSettings, IPSRemoteMenuDisconnect};
+    return actions[!self.offersDisplaySwitch && index >= 2 ? index + 1 : index];
+}
+
 - (void)drawRect:(CGRect)rect {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
-    for (NSUInteger i = 0; i < 4; i++) {
-        CGFloat start = (-2.0 + i) * M_PI / 4 + 0.014;
-        CGFloat end = (-1.0 + i) * M_PI / 4 - 0.014;
+    CGFloat step = M_PI / self.actionCount;
+    for (NSUInteger i = 0; i < self.actionCount; i++) {
+        CGFloat start = -M_PI_2 + i * step + 0.014;
+        CGFloat end = -M_PI_2 + (i + 1) * step - 0.014;
         CGPoint outside = wheelPoint(_anchor, WheelOuterRadius, start);
         CGContextMoveToPoint(ctx, outside.x, outside.y);
         CGContextAddArc(ctx, _anchor.x, _anchor.y, WheelOuterRadius, M_PI - start, M_PI - end, 1);
@@ -167,7 +192,17 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
             [UIColor colorWithWhite:0.1 alpha:0.92];
         CGContextSetFillColorWithColor(ctx, fill.CGColor);
         CGContextFillPath(ctx);
-        icon(ctx, wheelPoint(_anchor, WheelRadius, (start + end) / 2), i, _disconnected);
+        IPSRemoteMenuAction action = [self actionAtIndex:i];
+        CGPoint point = wheelPoint(_anchor, WheelRadius, (start + end) / 2);
+        if (action == IPSRemoteMenuDisplay) {
+            NSString *title = _showingMacBook ? @"Virtual" : @"MacBook";
+            UIFont *font = [UIFont boldSystemFontOfSize:10];
+            CGPoint position = CGPointMake(point.x - [title sizeWithFont:font].width / 2, point.y + 8);
+            [[UIColor whiteColor] setFill];
+            [title drawAtPoint:position withFont:font];
+            point.y -= 5;
+        }
+        icon(ctx, point, action, _disconnected, _showingMacBook);
     }
     CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0.1 alpha:0.9].CGColor);
     CGContextFillEllipseInRect(ctx, CGRectMake(_anchor.x - 23, _anchor.y - 23, 46, 46));
@@ -183,6 +218,7 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
 }
 @synthesize delegate = _delegate;
 @synthesize disconnected = _disconnected;
+@synthesize offersDisplaySwitch = _offersDisplaySwitch, showingMacBook = _showingMacBook;
 @synthesize keyboardTop = _keyboardTop;
 
 - (id)initWithFrame:(CGRect)frame {
@@ -221,6 +257,8 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
         _wheel.frame = CGRectMake(_anchor.x - halfHeight, y - halfHeight, halfHeight + 4, 2 * halfHeight);
         _wheel.anchor = CGPointMake(halfHeight, halfHeight);
         _wheel.disconnected = self.disconnected;
+        _wheel.offersDisplaySwitch = self.offersDisplaySwitch;
+        _wheel.showingMacBook = self.showingMacBook;
         _wheel.selection = -1;
         _open = YES;
         [_wheel setNeedsDisplay];
@@ -239,7 +277,8 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
 - (NSInteger)selectionAt:(CGPoint)point {
     CGFloat dx = _anchor.x - point.x, dy = point.y - _anchor.y;
     if (dx < 20 || hypot(dx, dy) < WheelInnerRadius) return -1;
-    return MIN(3, MAX(0, (NSInteger)floor((atan2(dy, dx) + M_PI_2) / (M_PI / 4))));
+    NSInteger count = (NSInteger)_wheel.actionCount;
+    return MIN(count - 1, MAX(0, (NSInteger)floor((atan2(dy, dx) + M_PI_2) * count / M_PI)));
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
@@ -247,7 +286,7 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
     NSInteger selection = _open ? [self selectionAt:[_touch locationInView:self]] : -1;
     _touch = nil;
     [self closeWheel];
-    if (selection >= 0) [_delegate remoteMenuSelected:(IPSRemoteMenuAction)selection];
+    if (selection >= 0) [_delegate remoteMenuSelected:[_wheel actionAtIndex:(NSUInteger)selection]];
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {

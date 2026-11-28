@@ -4,7 +4,7 @@ import Foundation
 
 final class MouseInput {
     var enabled: Bool { AXIsProcessTrusted() }
-    private let displayID: CGDirectDisplayID
+    private var displayID: CGDirectDisplayID
     private let source = CGEventSource(stateID: .privateState)
     private var down = false
     private var at = CGPoint.zero
@@ -13,6 +13,12 @@ final class MouseInput {
     private var clickCount: Int64 = 1
 
     init(displayID: CGDirectDisplayID) { self.displayID = displayID }
+
+    func useDisplay(_ id: CGDirectDisplayID) {
+        releaseButton()
+        displayID = id
+        lastClickAt = .distantPast
+    }
 
     func releaseButton() {
         if down { post(.leftMouseUp); down = false }

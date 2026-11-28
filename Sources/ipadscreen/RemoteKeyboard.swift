@@ -9,8 +9,14 @@ enum RemoteControlRecord {
     static let text: UInt8 = 0x74          // t
     static let gesture: UInt8 = 0x67       // g
     static let clipboard: UInt8 = 0x70     // p
+    static let display: UInt8 = 0x64       // d
     static let version: UInt8 = 1
     static let maxClipboardBytes = 128 * 1024
+}
+
+enum RemoteDisplaySource: UInt8 {
+    case virtual = 0
+    case builtIn = 1
 }
 
 final class RemoteKeyboard {

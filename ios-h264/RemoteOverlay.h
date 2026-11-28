@@ -4,7 +4,8 @@ typedef NS_ENUM(NSUInteger, IPSRemoteMenuAction) {
     IPSRemoteMenuKeyboard,
     IPSRemoteMenuKeys,
     IPSRemoteMenuSettings,
-    IPSRemoteMenuDisconnect
+    IPSRemoteMenuDisconnect,
+    IPSRemoteMenuDisplay
 };
 
 @protocol IPSRemoteOverlayDelegate <NSObject>
@@ -39,5 +40,7 @@ enum {
 @interface IPSRemoteMenu : UIView
 @property (nonatomic, assign) id<IPSRemoteOverlayDelegate> delegate;
 @property (nonatomic) BOOL disconnected;
+@property (nonatomic) BOOL offersDisplaySwitch;
+@property (nonatomic) BOOL showingMacBook;
 @property (nonatomic) CGFloat keyboardTop;
 @end
