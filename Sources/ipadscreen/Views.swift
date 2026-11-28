@@ -24,7 +24,7 @@ struct MenuBarPanel: View {
 
     private var header: some View {
         HStack {
-            Text("iPadScreen")
+            Text("RePadoMac")
                 .font(.system(size: 13, weight: .semibold))
             Spacer()
             StatusBadge(state: state)

@@ -189,7 +189,7 @@ static int dialWiFi(NSString *host) {
     _video.multipleTouchEnabled = YES;
 
     _label = [[[UILabel alloc] initWithFrame:CGRectMake(20, 25, 550, 50)] autorelease];
-    _label.text = @"Waiting for iPadScreen on the Mac";
+    _label.text = @"Waiting for RePadoMac on the Mac";
     _label.backgroundColor = [UIColor clearColor];
     _label.textColor = [UIColor whiteColor];
     _label.font = [UIFont systemFontOfSize:17];
@@ -657,7 +657,7 @@ static int dialWiFi(NSString *host) {
     if (_label.hidden == NO)
         _label.text = suspended ? @"Disconnected · Swipe from the right edge to reconnect" :
             [status isEqualToString:@"Pair over USB"] ?
-            @"Start iPadScreen and connect USB to pair" : @"Waiting for iPadScreen on the Mac";
+            @"Start RePadoMac and connect USB to pair" : @"Waiting for RePadoMac on the Mac";
     _shown = _refreshes = 0;
     _drawTotal = 0;
     _statsTime = now;

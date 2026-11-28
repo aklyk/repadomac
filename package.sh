@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Builds iPadScreen.app: a universal (Intel + Apple Silicon) macOS app that
+# Builds RePadoMac.app: a universal (Intel + Apple Silicon) macOS app that
 # runs by double-clicking, with no Swift, Xcode or terminal required.
 #
 # Usage: ./package.sh [--adhoc] [--native]
@@ -20,8 +20,8 @@ for option in "$@"; do
     esac
 done
 
-VERSION="0.4.0"
-APP="build/iPadScreen.app"
+VERSION="0.4.1"
+APP="build/RePadoMac.app"
 # Where SwiftPM puts the product depends on the toolchain version, so ask it
 # instead of hardcoding .build/<triple>/release. Newer toolchains write every
 # triple to the same directory, so each binary is copied out right after its
@@ -32,7 +32,7 @@ ARM="$STAGE/arm64"
 X86="$STAGE/x86_64"
 
 echo ""
-echo "  Packaging iPadScreen.app $VERSION…"
+echo "  Packaging RePadoMac.app $VERSION…"
 echo ""
 
 # --- Build -----------------------------------------------------------------
@@ -77,9 +77,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>iPadScreen</string>
+    <string>RePadoMac</string>
     <key>CFBundleDisplayName</key>
-    <string>iPadScreen H.264</string>
+    <string>RePadoMac</string>
     <key>CFBundleIdentifier</key>
     <string>com.george.ipadscreen.h264mac</string>
     <key>CFBundleVersion</key>
@@ -131,7 +131,7 @@ echo ""
 echo "  ✓ Done: $PWD/$APP  ($SIZE)"
 echo ""
 echo "  To install on another Mac:"
-echo "    1. Copy iPadScreen.app to /Applications"
+echo "    1. Copy RePadoMac.app to /Applications"
 echo "    2. On first launch macOS blocks it (not notarized): open System"
 echo "       Settings › Privacy & Security and click Open Anyway"
 echo "    3. Install BetterDisplay for the virtual display"

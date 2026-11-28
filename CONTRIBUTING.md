@@ -1,8 +1,7 @@
 # Contributing
 
-Thanks for helping. iPadScreen has only been tested on one iPad (iPad 2,
-iOS 6.1.3) and one Mac (M1 Mac mini, macOS 26), so reports from other
-hardware are as useful as code.
+The README lists the hardware used to test RePadoMac. Reports from other
+devices help establish compatibility.
 
 ## Ways to help
 
@@ -13,11 +12,11 @@ hardware are as useful as code.
   - Wi-Fi or USB, and the numbers from the iPad app's settings panel
     (drawn fps, decode ms, network fps, dropped frames)
   - What went wrong, and the Mac log if relevant: run
-    `/Applications/iPadScreen.app/Contents/MacOS/iPadScreen -v` in Terminal
+    `/Applications/RePadoMac.app/Contents/MacOS/iPadScreen -v` in Terminal
 - **Port the host side to Windows or Linux.** The iPad app doesn't care what
   it's talking to, so a new platform only needs a server. See
   [Porting the host](#porting-the-host).
-- **Fix bugs** and the issues listed under "Known issues" in the README.
+- **Fix bugs** reported in the issue tracker.
 
 ## Building
 
@@ -25,13 +24,13 @@ See the README: [Mac app](README.md#mac-app) and [iPad app](README.md#ipad-app).
 Short version:
 
 ```bash
-./package.sh            # Mac app → build/iPadScreen.app
-cd ios && make package  # iPad app → ios/packages/*.deb (needs theos + iOS 6.1 SDK)
+./package.sh                                 # Mac app → build/RePadoMac.app
+tools/build-ios.sh /path/to/iPhoneOS6.1.sdk    # iPad app → build/ios/RePadoMac.app
 ```
 
 After a toolchain update, check that the build you install is actually new
-(look at the file's timestamp) and, for the iPad app, that it still launches
-on a device; see the crash note in the README's iPad section.
+(look at the file's timestamp) and that the iPad app still launches on a device
+after signing and installing it.
 
 ## Code guidelines
 

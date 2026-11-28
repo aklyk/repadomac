@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/repadomac/mac.png" alt="RePadoMac icon" width="128">
+</p>
+
 # RePadoMac
 
 **Turn a jailbroken iOS 6 iPad into a second Mac display you can control by touch.**
@@ -56,26 +60,28 @@ an Xcode toolchain that provides `xcrun -f ld-classic`.
 brew install libusbmuxd
 brew install --cask betterdisplay
 ./package.sh --adhoc --native
-ditto build/iPadScreen.app "/Applications/iPadScreen H.264.app"
+ditto build/RePadoMac.app /Applications/RePadoMac.app
 ```
 
 Omit `--native` for a universal Intel and Apple Silicon build. Open
-**iPadScreen H.264** from Applications. Approve the locally signed build in
+**RePadoMac** from Applications. Approve the locally signed build in
 Privacy & Security if macOS prompts, then grant the permissions above.
+When upgrading from 0.4.0, quit the old `iPadScreen H.264.app` and move it out
+of Applications before copying the new bundle.
 
 ### iPad app
 
 ```sh
 brew install ldid
 tools/build-ios.sh /path/to/iPhoneOS6.1.sdk
-ldid -S build/iPadScreenH264.app/iPadScreenH264
-tools/package-ios.sh build/iPadScreenH264.app
+ldid -S build/ios/RePadoMac.app/iPadScreenH264
+tools/package-ios.sh build/ios/RePadoMac.app
 ```
 
-Install the generated `build/release/iPadScreen-H264-*-iphoneos-arm.deb` on the
+Install the generated `build/release/RePadoMac-*-iphoneos-arm.deb` on the
 jailbroken iPad with your package manager or `dpkg -i` over SSH. If the icon
 needs refreshing, run `su mobile -c /usr/bin/uicache` on the iPad. Open
-**iPadScreen H.264** on its Home Screen.
+**RePadoMac** on its Home Screen.
 
 ## First connection
 

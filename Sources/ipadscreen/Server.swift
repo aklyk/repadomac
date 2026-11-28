@@ -438,7 +438,7 @@ final class StreamServer {
             <!DOCTYPE html>
             <html><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-            <title>iPadScreen</title>
+            <title>RePadoMac</title>
             <style>
               body { background:#000; color:#ccc; font:17px -apple-system,Helvetica,sans-serif;
                      text-align:center; padding-top:120px; margin:0; }
@@ -451,7 +451,7 @@ final class StreamServer {
               .err { color:#ff6b6b; }
             </style></head><body>
             <h1>Enter the pairing code</h1>
-            <p>It's shown in the iPadScreen app on your Mac.</p>
+            <p>It's shown in the RePadoMac app on your Mac.</p>
             \(note)
             <form method="get" action="/">
               <input name="code" type="text" pattern="[0-9]*" maxlength="4" autocomplete="off"><br>

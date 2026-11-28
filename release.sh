@@ -1,9 +1,9 @@
 #!/bin/bash
 #
 # Builds the files for a GitHub release into build/release/:
-#   iPadScreen-<version>-macOS.zip       the Mac app, signed ad-hoc
+#   RePadoMac-<version>-macOS.zip       the Mac app, signed ad-hoc
 #   iPadScreen-<version>-iOS-JPEG.deb    the original JPEG iPad app (with THEOS)
-#   iPadScreen-H264-<version>-iphoneos-arm.deb (with IOS_H264_SIGNED_APP)
+#   RePadoMac-<version>-iphoneos-arm.deb (with IOS_H264_SIGNED_APP)
 #   SHA256SUMS.txt
 #
 # Usage: ./release.sh
@@ -19,7 +19,7 @@ mkdir -p "$OUT"
 # --- Mac app ---------------------------------------------------------------
 ./package.sh --adhoc
 # ditto keeps the bundle's symlinks and extended attributes intact, unlike zip.
-ditto -c -k --keepParent build/iPadScreen.app "$OUT/iPadScreen-$VERSION-macOS.zip"
+ditto -c -k --keepParent build/RePadoMac.app "$OUT/RePadoMac-$VERSION-macOS.zip"
 
 # --- iPad app --------------------------------------------------------------
 if [ -z "$THEOS" ]; then

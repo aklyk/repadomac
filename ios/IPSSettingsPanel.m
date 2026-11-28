@@ -115,13 +115,15 @@ static const NSTimeInterval kSlideDuration = 0.28;
 /// version, update it there and in the package's `control` file.
 - (void)addVersionLabel {
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+    NSString *name = [info objectForKey:@"CFBundleDisplayName"];
     NSString *version = [info objectForKey:@"CFBundleShortVersionString"];
+    if (name.length == 0) name = @"iPadScreen";
     if (version.length == 0) version = @"?";
 
     CGFloat h = 18;
     UILabel *label = [[UILabel alloc] initWithFrame:
                       CGRectMake(20, _sheet.bounds.size.height - h - 16, kPanelWidth - 40, h)];
-    label.text = [NSString stringWithFormat:@"iPadScreen %@", version];
+    label.text = [NSString stringWithFormat:@"%@ %@", name, version];
     label.font = [UIFont systemFontOfSize:11];
     label.textColor = [UIColor colorWithWhite:1.0 alpha:0.3];
     label.textAlignment = UITextAlignmentCenter;

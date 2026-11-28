@@ -117,7 +117,7 @@ struct IPadScreenApp: App {
         // The window is the first scene because SwiftUI shows the first
         // scene at launch. With the menu bar extra first, the window never
         // opened and a first-time user was left with an inert Dock icon.
-        Window("iPadScreen H.264", id: "main") {
+        Window("RePadoMac", id: "main") {
             MainWindow(state: delegate.state)
                 .background(WindowOpenerCapture(delegate: delegate))
         }
@@ -335,7 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.messageText = "Screen Recording permission needed"
         alert.informativeText = """
-            Turn on iPadScreen in System Settings › Privacy & Security › \
+            Turn on RePadoMac in System Settings › Privacy & Security › \
             Screen & System Audio Recording.
 
             After granting it, the app has to be relaunched; macOS only picks \
@@ -418,7 +418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 print("Safari on the iPad: http://\(ip):\(Settings.shared.port)")
                 print("Pairing code: \(Settings.shared.pairingCode)")
             } else {
-                print("Open iPadScreen H.264 on the iPad. Connect USB once to enable Wi-Fi pairing.")
+                print("Open RePadoMac on the iPad. Connect USB once to enable Wi-Fi pairing.")
             }
             print("Press Ctrl-C to stop")
 

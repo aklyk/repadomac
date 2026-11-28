@@ -1,12 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
-installed="/Applications/iPadScreen H.264.app"
-build="$(cd "$(dirname "$0")/.." && pwd)/build/iPadScreen.app"
+installed="/Applications/RePadoMac.app"
+build="$(cd "$(dirname "$0")/.." && pwd)/build/RePadoMac.app"
 app="$installed"
 if [[ ! -x "$app/Contents/MacOS/iPadScreen" ]]; then app="$build"; fi
 if [[ ! -x "$app/Contents/MacOS/iPadScreen" ]]; then
-    echo "Build or install iPadScreen H.264 before starting."
+    echo "Build or install RePadoMac before starting."
     exit 1
 fi
 

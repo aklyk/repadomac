@@ -2,9 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 sdk="${1:-$PWD/build/iPhoneOS6.1.sdk}"
-app="${IPS_APP_DIR:-$PWD/build/iPadScreenH264.app}"
+app="${IPS_APP_DIR:-$PWD/build/ios/RePadoMac.app}"
 mkdir -p "$app"
-cp assets/ios-icons/Icon-72.png assets/ios-icons/Icon-72@2x.png "$app/"
+cp assets/repadomac/Icon-72.png assets/repadomac/Icon-72@2x.png "$app/"
 cp ios-h264/Info.plist "$app/Info.plist"
 xcrun clang -target armv7-apple-ios6.0 -isysroot "$sdk" -O2 -Wall -fno-objc-arc -DIPS_H264_TOUCH_PROBE="${IPS_H264_TOUCH_PROBE:-0}" \
     -fuse-ld="$(xcrun -f ld-classic)" \
