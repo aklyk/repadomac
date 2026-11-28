@@ -4,6 +4,10 @@
 static const NSTimeInterval FingerJoinDelay = 0.085;
 static const CGFloat SingleFingerTravel = 9;
 
+static NSTimeInterval touchTimestamp(NSSet *touches) {
+    return [(UITouch *)[touches anyObject] timestamp];
+}
+
 @implementation IPSRemoteGestures {
     UITouch *_touches[4];
     CGPoint _firstLocations[4];
@@ -53,7 +57,7 @@ static const CGFloat SingleFingerTravel = 9;
     } else {
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(failSingle) object:nil];
     }
-    _countReached = event.timestamp;
+    _countReached = touchTimestamp(touches);
     [self measurePoint:&_startPoint spread:&_startSpread];
     _lastPoint = _startPoint;
     _lastSpread = _startSpread;
@@ -82,7 +86,7 @@ static const CGFloat SingleFingerTravel = 9;
     [self measurePoint:&point spread:&spread];
     CGFloat travel = hypot(point.x - _startPoint.x, point.y - _startPoint.y);
     if (_count == 1 && travel >= SingleFingerTravel) { [self failSingle]; return; }
-    if (_count != 2 || event.timestamp - _countReached < FingerJoinDelay) return;
+    if (_count != 2 || touchTimestamp(touches) - _countReached < FingerJoinDelay) return;
     UIGestureRecognizerState next = UIGestureRecognizerStateChanged;
     if (self.state == UIGestureRecognizerStatePossible) {
         CGFloat separation = fabs(spread - _startSpread);
@@ -115,7 +119,7 @@ static const CGFloat SingleFingerTravel = 9;
         [self measurePoint:&point spread:&spread];
         _remotePoint = point;
         CGFloat dx = point.x - _startPoint.x, dy = point.y - _startPoint.y;
-        if (_count == 2 && !_moved && event.timestamp - _countReached < 0.35) {
+        if (_count == 2 && !_moved && touchTimestamp(touches) - _countReached < 0.35) {
             _remoteAction = IPSRemoteGestureRightClick;
         } else if (_count == 3) {
             if (fabs(dx) > 55 && fabs(dx) > fabs(dy) * 1.3) {

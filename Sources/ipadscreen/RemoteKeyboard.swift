@@ -64,8 +64,10 @@ final class RemoteKeyboard {
         switch action {
         case 0: runDocklet("Mission Control")
         case 1: runDocklet("Launchpad")
-        case 2: post(CGKeyCode(kVK_RightArrow), flags: .maskControl)
-        case 3: post(CGKeyCode(kVK_LeftArrow), flags: .maskControl)
+        case 2, 3:
+            let key = action == 2 ? kVK_RightArrow : kVK_LeftArrow
+            // WindowServer matches the additional flags of physical arrow keys.
+            post(CGKeyCode(key), flags: [.maskControl, .maskNumericPad, .maskSecondaryFn])
         case 4: runDocklet("Mission Control", arguments: ["1"])
         default: break
         }
@@ -101,10 +103,14 @@ final class RemoteKeyboard {
 
     private func runDocklet(_ name: String, arguments: [String] = []) {
         DispatchQueue.main.async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/System/Applications/\(name).app/Contents/MacOS/\(name)")
-            process.arguments = arguments
-            do { try process.run() } catch { Log.debug("Could not open \(name)") }
+            // LaunchServices places the system overlay on the active display.
+            let app = URL(fileURLWithPath: "/System/Applications/\(name).app")
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.arguments = arguments
+            configuration.createsNewApplicationInstance = !arguments.isEmpty
+            NSWorkspace.shared.openApplication(at: app, configuration: configuration) { _, error in
+                if error != nil { Log.debug("Could not open \(name)") }
+            }
         }
     }
 

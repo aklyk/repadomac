@@ -20,7 +20,7 @@ for option in "$@"; do
     esac
 done
 
-VERSION="0.3.0"
+VERSION="0.3.2"
 APP="build/iPadScreen.app"
 # Where SwiftPM puts the product depends on the toolchain version, so ask it
 # instead of hardcoding .build/<triple>/release. Newer toolchains write every
