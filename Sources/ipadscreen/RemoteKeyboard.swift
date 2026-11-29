@@ -10,6 +10,8 @@ enum RemoteControlRecord {
     static let gesture: UInt8 = 0x67       // g
     static let clipboard: UInt8 = 0x70     // p
     static let display: UInt8 = 0x64       // d
+    static let audioSetting: UInt8 = 0x61  // a
+    static let brightness: UInt8 = 0x6c    // l
     static let version: UInt8 = 1
     static let maxClipboardBytes = 128 * 1024
 }
@@ -20,6 +22,10 @@ enum RemoteDisplaySource: UInt8 {
 }
 
 final class RemoteKeyboard {
+    enum Focus {
+        case unknown, noneditable, editable(CGRect?)
+    }
+
     private let source = CGEventSource(stateID: .privateState)
     private let focusQueue = DispatchQueue(label: "ipadscreen.accessibility", qos: .userInitiated)
     private var focusCheck: DispatchWorkItem?
@@ -84,13 +90,11 @@ final class RemoteKeyboard {
         focusCheck = nil
     }
 
-    func checkFocus(at point: CGPoint, completion: @escaping () -> Void) {
+    func checkFocus(at point: CGPoint?, requireHit: Bool, on display: CGRect, completion: @escaping (Focus) -> Void) {
         cancelFocusCheck()
         let work = DispatchWorkItem {
             // AX calls can block while the focused application is busy.
-            // Keep them off the capture and transport queue.
-            guard AXIsProcessTrusted(), Self.focusedEditableField(at: point) else { return }
-            completion()
+            completion(Self.focusedField(at: point, requireHit: requireHit, on: display))
         }
         focusCheck = work
         focusQueue.asyncAfter(deadline: .now() + .milliseconds(80), execute: work)
@@ -151,21 +155,69 @@ final class RemoteKeyboard {
         return shortcutKeys[russianKeys[letter] ?? letter].map(CGKeyCode.init)
     }
 
-    private static func focusedEditableField(at point: CGPoint) -> Bool {
+    private static func focusedField(at point: CGPoint?, requireHit: Bool, on display: CGRect) -> Focus {
+        guard AXIsProcessTrusted() else { return .unknown }
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.15)
-        guard let application = element(system, kAXFocusedApplicationAttribute) else { return false }
+        guard let application = element(system, kAXFocusedApplicationAttribute) else { return .unknown }
         AXUIElementSetMessagingTimeout(application, 0.15)
-        guard let field = element(application, kAXFocusedUIElementAttribute), editable(field) else { return false }
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success else { return false }
-        // Text inside a web input can hit an AX child of the focused field.
-        for _ in 0..<5 {
-            guard let current = hit else { return false }
-            if CFEqual(field, current) { return true }
-            hit = element(current, kAXParentAttribute)
+        guard let field = element(application, kAXFocusedUIElementAttribute) else { return .unknown }
+        guard editable(field) else { return .noneditable }
+
+        let position = axValue(field, kAXPositionAttribute, type: .cgPoint, initial: CGPoint.zero)
+        let size = axValue(field, kAXSizeAttribute, type: .cgSize, initial: CGSize.zero)
+        let bounds = position.flatMap { origin in size.map { CGRect(origin: origin, size: $0) } }
+        if let bounds, !bounds.intersects(display) { return .noneditable }
+        if let point, requireHit {
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success
+            else { return .unknown }
+            // Text inside a web input can hit an AX child of the focused field.
+            for _ in 0..<5 {
+                guard let current = hit, !CFEqual(field, current) else { break }
+                hit = element(current, kAXParentAttribute)
+            }
+            guard let hit, CFEqual(field, hit) else { return .noneditable }
         }
-        return false
+
+        var target = bounds
+        // For editors taller than the visible area, follow the insertion line.
+        if (bounds?.height ?? .infinity) > display.height / 3 {
+            if let caret = caretBounds(field), caret.intersects(display) {
+                target = caret
+            } else if let bounds {
+                let y = point.flatMap { bounds.contains($0) ? $0.y : nil } ?? bounds.minY + 16
+                target = CGRect(x: bounds.minX, y: y - 12, width: bounds.width, height: 24)
+            }
+        }
+        return .editable(target.flatMap { $0.intersects(display) ? $0.intersection(display) : nil })
+    }
+
+    private static func caretBounds(_ field: AXUIElement) -> CGRect? {
+        guard var selection = axValue(field, kAXSelectedTextRangeAttribute, type: .cfRange,
+                                      initial: CFRange(location: 0, length: 0)) else { return nil }
+        selection.location += selection.length
+        selection.length = 0
+        guard let range = AXValueCreate(.cfRange, &selection) else { return nil }
+        var value: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(field, kAXBoundsForRangeParameterizedAttribute as CFString,
+                                                          range, &value) == .success,
+              var bounds = unpackAXValue(value, type: .cgRect, initial: CGRect.zero), bounds.height > 0
+        else { return nil }
+        bounds.size.width = max(1, bounds.width)
+        return bounds
+    }
+
+    private static func axValue<T>(_ field: AXUIElement, _ name: String, type: AXValueType, initial: T) -> T? {
+        unpackAXValue(attribute(field, name), type: type, initial: initial)
+    }
+
+    private static func unpackAXValue<T>(_ attribute: CFTypeRef?, type: AXValueType, initial: T) -> T? {
+        guard let attribute, CFGetTypeID(attribute) == AXValueGetTypeID() else { return nil }
+        let value = unsafeDowncast(attribute, to: AXValue.self)
+        var result = initial
+        let read = withUnsafeMutablePointer(to: &result) { AXValueGetValue(value, type, $0) }
+        return read ? result : nil
     }
 
     private static func editable(_ element: AXUIElement) -> Bool {

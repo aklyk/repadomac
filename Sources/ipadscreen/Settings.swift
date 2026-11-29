@@ -37,6 +37,7 @@ final class Settings {
         static let wifiBitrate = "wifiBitrateKbps"
         static let touchEnabled = "touchEnabled"
         static let clipboardSyncEnabled = "clipboardSyncEnabled"
+        static let systemAudioEnabled = "systemAudioEnabled"
         static let h264Devices = "h264Devices"
     }
 
@@ -49,6 +50,7 @@ final class Settings {
             Key.wifiBitrate: 2_600,
             Key.touchEnabled: true,
             Key.clipboardSyncEnabled: true,
+            Key.systemAudioEnabled: false,
             Key.quality: 0.52,
             Key.autoQuality: true,
             Key.scale: 1.0,
@@ -130,6 +132,11 @@ final class Settings {
     var clipboardSyncEnabled: Bool {
         get { read { defaults.bool(forKey: Key.clipboardSyncEnabled) } }
         set { write { defaults.set(newValue, forKey: Key.clipboardSyncEnabled) } }
+    }
+
+    var systemAudioEnabled: Bool {
+        get { read { defaults.bool(forKey: Key.systemAudioEnabled) } }
+        set { write { defaults.set(newValue, forKey: Key.systemAudioEnabled) } }
     }
 
     func h264Key(for id: String) -> String? {

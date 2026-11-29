@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import "Decoder.h"
 #import "VideoView.h"
@@ -8,6 +9,8 @@
 #import "IPSSettingsPanel.h"
 #import "RemoteGestures.h"
 #import "RemoteOverlay.h"
+#import "StreamAudio.h"
+#import "BrightnessSync.h"
 #import <arpa/inet.h>
 #import <errno.h>
 #import <fcntl.h>
@@ -20,7 +23,13 @@
 static const uint16_t USBPort = 19777;
 static const uint16_t WiFiPort = 19778;
 static const uint32_t MaxPacket = 1000070;
-enum { PictureQueueDepth = 3 };
+enum { PictureQueueDepth = 3, TimedPictureQueueDepth = 8, TimedPictureHighWater = 6 };
+
+typedef struct {
+    CVPixelBufferRef buffer;
+    uint32_t timestamp;
+    BOOL timed;
+} Picture;
 enum { RemoteControlVersion = 1, MaxClipboardBytes = 128 * 1024, MaxKeyboardBytes = 4096 };
 enum { DisplayBuiltInAvailable = 1, DisplayVirtualAvailable = 2, DisplayShowingBuiltIn = 4, DisplaySwitchFailed = 8 };
 
@@ -52,6 +61,10 @@ static uint32_t read32(const uint8_t *bytes) {
     uint32_t value;
     memcpy(&value, bytes, 4);
     return ntohl(value);
+}
+
+static uint16_t read16(const uint8_t *bytes) {
+    return (uint16_t)((bytes[0] << 8) | bytes[1]);
 }
 
 static void put16(uint8_t *bytes, uint16_t value) {
@@ -140,7 +153,8 @@ static int dialWiFi(NSString *host) {
 @end
 
 @implementation Viewer {
-    VideoView *_video;
+    UIView *_video;
+    VideoView *_picture;
     UILabel *_label;
     NSLock *_socketLock;
     NSLock *_receiveGate;
@@ -152,20 +166,28 @@ static int dialWiFi(NSString *host) {
     IPSRemoteKeys *_keys;
     NSString *_deviceID, *_key, *_pairedHost, *_manualHost, *_discoveredHost;
     BOOL _preferredUSB, _currentUSB, _modeRequested, _suspended;
-    BOOL _remoteControls, _clipboardEnabled;
+    BOOL _remoteControls, _clipboardEnabled, _extendedControls;
     BOOL _waitingForDisplay;
+    StreamAudio *_audio;
+    IPSBrightnessSync *_brightness;
+    BOOL _systemAudioEnabled;
     uint8_t _displayFlags;
     uint32_t _displayPresented, _displayToPresent;
     unsigned _displayPresentationEpoch;
     BOOL _clipboardTracked, _applyingClipboard;
     NSInteger _pasteboardChangeCount;
     uint32_t _focusRequest;
-    CGFloat _keyboardTop;
+    CGRect _keyboardScreenFrame;
+    CGRect _field;
+    CGPoint _lastTap, _manualPointer;
+    BOOL _hasTap, _hasManualPointer, _keyboardOpenedManually;
+    BOOL _keyboardVisible, _autoShowKeys;
+    NSUInteger _focusRefresh;
     NSLock *_frameLock;
     dispatch_queue_t _input;
     int _socket;
     unsigned _epoch;
-    CVPixelBufferRef _pictures[PictureQueueDepth];
+    Picture _pictures[TimedPictureQueueDepth];
     unsigned _firstPicture, _pictureCount;
     CFAbsoluteTime _firstArrival;
     BOOL _primed;
@@ -183,10 +205,15 @@ static int dialWiFi(NSString *host) {
 }
 
 - (void)loadView {
-    _video = [[VideoView alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+    _video = [[UIView alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+    _video.backgroundColor = [UIColor blackColor];
+    _video.clipsToBounds = YES;
     self.view = _video;
     [_video release];
     _video.multipleTouchEnabled = YES;
+    _picture = [[[VideoView alloc] initWithFrame:_video.bounds] autorelease];
+    _picture.userInteractionEnabled = NO;
+    [_video addSubview:_picture];
 
     _label = [[[UILabel alloc] initWithFrame:CGRectMake(20, 25, 550, 50)] autorelease];
     _label.text = @"Waiting for RePadoMac on the Mac";
@@ -223,6 +250,9 @@ static int dialWiFi(NSString *host) {
     _key = [[defaults stringForKey:@"PairedKey"] copy];
     _pairedHost = [[defaults stringForKey:@"PairedHost"] copy];
     _manualHost = [[defaults stringForKey:@"ManualHost"] copy];
+    [defaults registerDefaults:@{@"AutoShowKeys": @YES}];
+    _autoShowKeys = [defaults boolForKey:@"AutoShowKeys"];
+    _field = CGRectNull;
     _preferredUSB = [defaults objectForKey:@"PreferUSB"] ? [defaults boolForKey:@"PreferUSB"] : YES;
     _keyboard = [[[IPSRemoteKeyboard alloc] initWithFrame:CGRectMake(0, 0, 1, 1)] autorelease];
     _keyboard.delegate = self;
@@ -240,12 +270,17 @@ static int dialWiFi(NSString *host) {
     _panel = [[IPSSettingsPanel alloc] initWithHost:_manualHost];
     _panel.delegate = self;
     [_panel presentInView:_video edgeHandle:NO];
+    [_panel setAutoShowKeys:_autoShowKeys];
     [_panel setUSBSelected:_preferredUSB];
     [_panel release];
     _discovery = [[IPSDiscovery alloc] initWithServiceType:@"_ips-h264._tcp."];
     _discovery.delegate = self;
     [_discovery start];
 
+    _audio = [[StreamAudio alloc] init];
+    _brightness = [[IPSBrightnessSync alloc] init];
+    [_brightness setForeground:[UIApplication sharedApplication].applicationState == UIApplicationStateActive];
+    [self updateBrightnessSettings];
     _frameLock = [[NSLock alloc] init];
     _input = dispatch_queue_create("ipadscreen.h264.input", DISPATCH_QUEUE_SERIAL);
     _statsTime = CFAbsoluteTimeGetCurrent();
@@ -254,8 +289,10 @@ static int dialWiFi(NSString *host) {
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(inactive:)
         name:UIApplicationWillResignActiveNotification object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(pasteboardChanged:)
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(becameActive:)
         name:UIApplicationDidBecomeActiveNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(audioInterrupted:)
+        name:AVAudioSessionInterruptionNotification object:[AVAudioSession sharedInstance]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(pasteboardChanged:)
         name:UIPasteboardChangedNotification object:[UIPasteboard generalPasteboard]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardFrameChanged:)
@@ -277,12 +314,35 @@ static int dialWiFi(NSString *host) {
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    [self layoutRemoteKeys];
+    [self layoutRemoteOverlays];
 }
 
 - (void)inactive:(NSNotification *)note {
     [self releaseTouch];
     _focusRequest++;
+    [_audio setPlaying:NO bufferDuration:0];
+    [_brightness setForeground:NO];
+    [self sendBrightnessSubscription];
+    [self updateBrightnessSettings];
+    _displayLink.paused = YES;
+}
+
+- (void)becameActive:(NSNotification *)note {
+    _displayLink.paused = NO;
+    [self pasteboardChanged:nil];
+    [self updateAudioPlayback];
+    [_brightness setForeground:YES];
+    [self sendBrightnessSubscription];
+    [self updateBrightnessSettings];
+}
+
+- (void)audioInterrupted:(NSNotification *)note {
+    BOOL began = [[note.userInfo objectForKey:AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] ==
+        AVAudioSessionInterruptionTypeBegan;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (began) [_audio setPlaying:NO bufferDuration:0];
+        else [self updateAudioPlayback];
+    });
 }
 
 - (void)listenUSB {
@@ -417,11 +477,13 @@ static int dialWiFi(NSString *host) {
         _focusRequest++;
         _remoteControls = NO;
         _clipboardEnabled = NO;
+        [self resetAudioControl];
         [self resetDisplayControl];
     });
     uint8_t controls = RemoteControlVersion;
     [self send:'c' bytes:&controls length:1 epoch:epoch];
     [self send:'d' bytes:NULL length:0 epoch:epoch];
+    [self send:'a' bytes:NULL length:0 epoch:epoch];
 
     [self receiveFrames:fd channel:channel epoch:epoch];
     [_socketLock lock];
@@ -439,6 +501,7 @@ static int dialWiFi(NSString *host) {
             _label.hidden = NO;
             _remoteControls = NO;
             _clipboardEnabled = NO;
+            [self resetAudioControl];
             [self resetDisplayControl];
             [self hideRemoteKeyboard];
             [self setRemoteKeysVisible:NO];
@@ -472,6 +535,54 @@ static int dialWiFi(NSString *host) {
     [self enqueue:'M' data:[NSData dataWithBytes:&mode length:1]];
 }
 
+- (void)settingsPanelDidChangeBrightnessOptions:(NSUInteger)options {
+    _brightness.options = options;
+    [self sendBrightnessSubscription];
+    [self updateBrightnessSettings];
+}
+
+- (void)settingsPanelDidRequestBrightnessMatch {
+    if (![_brightness beginMatch]) return;
+    [self enqueue:'l' data:[NSData data]];
+    [self updateBrightnessSettings];
+}
+
+- (void)settingsPanelDidRequestBrightnessReset {
+    [_brightness resetMatch];
+    [self updateBrightnessSettings];
+}
+
+- (void)sendBrightnessSubscription {
+    if (!_remoteControls) return;
+    uint8_t value = _brightness.subscription;
+    [self enqueue:'l' data:[NSData dataWithBytes:&value length:1]];
+}
+
+- (void)updateBrightnessSettings {
+    [_panel setBrightnessOptions:_brightness.options detail:_brightness.detail
+                         canMatch:_brightness.canMatch canReset:_brightness.canReset];
+}
+
+- (void)settingsPanelDidChangeSystemAudio:(BOOL)enabled {
+    if (!_extendedControls) return;
+    uint8_t value = enabled ? 1 : 0;
+    [self enqueue:'a' data:[NSData dataWithBytes:&value length:1]];
+}
+
+- (void)updateAudioPlayback {
+    [_socketLock lock];
+    BOOL usb = _currentUSB;
+    [_socketLock unlock];
+    BOOL active = [UIApplication sharedApplication].applicationState == UIApplicationStateActive;
+    [_audio setPlaying:_systemAudioEnabled && active bufferDuration:usb ? 0.045 : 0.065];
+}
+
+- (void)resetAudioControl {
+    _extendedControls = _systemAudioEnabled = NO;
+    [_audio setPlaying:NO bufferDuration:0];
+    [_panel setSystemAudio:NO available:NO];
+}
+
 - (void)settingsPanelDidChangeHost:(NSString *)host {
     NSString *trimmed = [host stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length > 253) return;
@@ -503,7 +614,7 @@ static int dialWiFi(NSString *host) {
 
 - (void)receiveFrames:(int)fd channel:(H264Channel *)channel epoch:(unsigned)epoch {
     H264Decoder *decoder = nil;
-    BOOL needKeyframe = YES;
+    BOOL needKeyframe = YES, audioEnabled = NO;
     for (;;) {
         @autoreleasepool {
             uint8_t kind = 0;
@@ -522,6 +633,24 @@ static int dialWiFi(NSString *host) {
                 [self applyHostMode:bytes[0] == 0];
                 continue;
             }
+            if (kind == 'a' && size == 1 && bytes[0] <= 1) {
+                BOOL enabled = bytes[0] != 0;
+                if (audioEnabled != enabled) {
+                    audioEnabled = enabled;
+                    [_frameLock lock];
+                    [self discardPictures];
+                    [_frameLock unlock];
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{ [self remoteRecord:kind data:payload epoch:epoch]; });
+                continue;
+            }
+            if (kind == 'U' && audioEnabled && size > 4 && size <= 4 + 2 * StreamAudioMaxFrames && !(size & 1)) {
+                [_audio enqueuePCM:bytes + 4 frames:(size - 4) / 2 timestamp:read32(bytes)];
+                [_frameLock lock];
+                _receivedBytes += networkBytes;
+                [_frameLock unlock];
+                continue;
+            }
             if (kind == 'd' && size == 5) {
                 uint32_t marker = read32(bytes + 1);
                 if (marker) {
@@ -535,7 +664,9 @@ static int dialWiFi(NSString *host) {
                 continue;
             }
             if ((kind == 'c' && size == 2 && bytes[0] == RemoteControlVersion) ||
-                (kind == 'f' && size == 4) || (kind == 'p' && size <= MaxClipboardBytes)) {
+                (kind == 'l' && size == 3 && (bytes[0] & 0x7f) <= 2) ||
+                (kind == 'f' && (size == 4 || size == 5 || (size == 9 && bytes[4] == 3) || size == 13)) ||
+                (kind == 'p' && size <= MaxClipboardBytes)) {
                 dispatch_async(dispatch_get_main_queue(), ^{ [self remoteRecord:kind data:payload epoch:epoch]; });
                 continue;
             }
@@ -545,13 +676,16 @@ static int dialWiFi(NSString *host) {
                     width:(bytes[0] << 8) | bytes[1] height:(bytes[2] << 8) | bytes[3] output:self];
                 if (!decoder) break;
                 needKeyframe = YES;
-            } else if (kind == 'V' && size > 5 && decoder) {
+            } else if (((kind == 'V' && size > 5) || (kind == 'v' && audioEnabled && size > 9)) && decoder) {
                 uint32_t sequence = read32(bytes);
+                BOOL timed = kind == 'v';
+                NSUInteger header = timed ? 9 : 5;
+                CMTime time = timed ? CMTimeMake(read32(bytes + 5), StreamAudioRate) : CMTimeMake(sequence, 60);
                 BOOL keyframe = (bytes[4] & 1) != 0;
                 CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
                 BOOL tried = !needKeyframe || keyframe;
-                BOOL success = tried && [decoder decode:[payload subdataWithRange:NSMakeRange(5, size - 5)]
-                                                 sequence:sequence keyframe:keyframe];
+                BOOL success = tried && [decoder decode:[payload subdataWithRange:NSMakeRange(header, size - header)]
+                                                 sequence:sequence presentationTime:time keyframe:keyframe];
                 [_frameLock lock];
                 _received++;
                 _receivedBytes += networkBytes;
@@ -576,28 +710,35 @@ static int dialWiFi(NSString *host) {
 
 // Called with _frameLock held.
 - (void)discardPictures {
-    while (_pictureCount) CVPixelBufferRelease([self takePicture]);
+    while (_pictureCount) CVPixelBufferRelease([self takePicture].buffer);
     _primed = NO;
 }
 
-- (void)decoder:(H264Decoder *)decoder didDecode:(CVPixelBufferRef)buffer {
+- (void)decoder:(H264Decoder *)decoder didDecode:(CVPixelBufferRef)buffer presentationTime:(CMTime)time {
+    BOOL timed = time.timescale == StreamAudioRate;
+    unsigned depth = timed ? TimedPictureQueueDepth : PictureQueueDepth;
     [_frameLock lock];
-    if (_pictureCount == PictureQueueDepth) {
-        CVPixelBufferRelease([self takePicture]);
+    while (_pictureCount >= depth) {
+        CVPixelBufferRelease([self takePicture].buffer);
         _dropped++;
     }
     if (!_pictureCount) _firstArrival = CFAbsoluteTimeGetCurrent();
-    _pictures[(_firstPicture + _pictureCount++) % PictureQueueDepth] = CVPixelBufferRetain(buffer);
+    _pictures[(_firstPicture + _pictureCount++) % TimedPictureQueueDepth] =
+        (Picture){CVPixelBufferRetain(buffer), (uint32_t)time.value, timed};
     _decoded++;
     [_frameLock unlock];
 }
 
 // Called with _frameLock held.
-- (CVPixelBufferRef)takePicture {
-    CVPixelBufferRef picture = _pictures[_firstPicture];
-    _firstPicture = (_firstPicture + 1) % PictureQueueDepth;
+- (Picture)takePicture {
+    Picture picture = _pictures[_firstPicture];
+    _firstPicture = (_firstPicture + 1) % TimedPictureQueueDepth;
     _pictureCount--;
     return picture;
+}
+
+- (NSTimeInterval)picturePresentationTime:(Picture)picture {
+    return picture.timed ? [_audio presentationTime:picture.timestamp] : 0;
 }
 
 - (void)drawFrame:(CADisplayLink *)link {
@@ -609,15 +750,35 @@ static int dialWiFi(NSString *host) {
     unsigned presentationEpoch = 0;
     if (!_pictureCount) {
         _primed = NO;
-    } else if (_primed || _pictureCount > 1 || now - _firstArrival >= 0.024) {
-        _primed = YES;
-        buffer = [self takePicture];
-        presentation = _displayToPresent;
-        presentationEpoch = _displayPresentationEpoch;
+    } else {
+        double due = [self picturePresentationTime:_pictures[_firstPicture]];
+        double deadline = due ? CACurrentMediaTime() + link.duration : 0;
+        // Give a short network burst time to drain at the normal refresh rate.
+        while (due && due < deadline - 3 * link.duration && _pictureCount > PictureQueueDepth) {
+            Picture next = _pictures[(_firstPicture + 1) % TimedPictureQueueDepth];
+            double nextDue = [self picturePresentationTime:next];
+            if (!nextDue || nextDue > deadline) break;
+            CVPixelBufferRelease([self takePicture].buffer);
+            _dropped++;
+            due = nextDue;
+        }
+        // ScreenCaptureKit can deliver audio later than video. Keep picture
+        // latency bounded if waiting for that clock would fill the decoder queue.
+        BOOL ready = due ? (due <= deadline || _pictureCount >= TimedPictureHighWater) :
+            (_primed || _pictureCount > 1 || now - _firstArrival >= 0.024);
+        if (ready) {
+            _primed = YES;
+            buffer = [self takePicture].buffer;
+            presentation = _displayToPresent;
+            presentationEpoch = _displayPresentationEpoch;
+        }
     }
     [_frameLock unlock];
     if (buffer) {
-        if ([_video displayVideo:buffer]) {
+        CGSize previousSize = _picture.videoSize;
+        BOOL drawn = [_picture displayVideo:buffer];
+        if (!CGSizeEqualToSize(previousSize, _picture.videoSize)) [self layoutRemoteOverlays];
+        if (drawn) {
             _shown++;
             _drawTotal += CFAbsoluteTimeGetCurrent() - now;
             _label.hidden = YES;
@@ -653,7 +814,7 @@ static int dialWiFi(NSString *host) {
         (_key ? @"Connecting…" : @"Pair over USB");
     [_socketLock unlock];
     [_panel updateConnection:status drawFPS:_shown / elapsed netFPS:rx / elapsed decodeMS:ms
-                        mbps:mbps dropped:drop frameSize:_video.videoSize];
+                        mbps:mbps dropped:drop frameSize:_picture.videoSize];
     if (_label.hidden == NO)
         _label.text = suspended ? @"Disconnected · Swipe from the right edge to reconnect" :
             [status isEqualToString:@"Pair over USB"] ?
@@ -702,18 +863,30 @@ static int dialWiFi(NSString *host) {
 - (void)remoteRecord:(uint8_t)kind data:(NSData *)data epoch:(unsigned)epoch {
     if (![self hasEpoch:epoch]) return;
     if (kind == 'c') {
+        BOOL firstControls = !_remoteControls;
         _remoteControls = YES;
+        if (firstControls) [self sendBrightnessSubscription];
         _clipboardEnabled = (((const uint8_t *)data.bytes)[1] & 1) != 0;
         if (_clipboardEnabled) {
             if (_clipboardTracked) [self pasteboardChanged:nil];
             else _pasteboardChangeCount = [UIPasteboard generalPasteboard].changeCount;
         }
         _clipboardTracked = _clipboardEnabled;
+    } else if (kind == 'a') {
+        _extendedControls = YES;
+        _systemAudioEnabled = ((const uint8_t *)data.bytes)[0] != 0;
+        [_panel setSystemAudio:_systemAudioEnabled available:YES];
+        [self updateAudioPlayback];
+    } else if (kind == 'l') {
+        const uint8_t *bytes = data.bytes;
+        [_brightness receiveMode:bytes[0] & 0x7f level:read16(bytes + 1) snapshot:(bytes[0] & 0x80) != 0];
+        [self updateBrightnessSettings];
     } else if (kind == 'd') {
         const uint8_t *bytes = data.bytes;
         uint32_t marker = read32(bytes + 1);
         _displayFlags = bytes[0];
         _waitingForDisplay = marker && marker != _displayPresented;
+        [_brightness setDisplayReady:!_waitingForDisplay];
         [self updateDisplayMenu];
         if (_displayFlags & DisplaySwitchFailed) {
             UIAlertView *alert = [[[UIAlertView alloc] initWithTitle:@"Display unavailable"
@@ -723,7 +896,7 @@ static int dialWiFi(NSString *host) {
         }
     } else if (kind == 'f' && _remoteControls && !_waitingForDisplay && !_panel.isOpen &&
                read32(data.bytes) == _focusRequest && [UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
-        [_keyboard becomeFirstResponder];
+        [self applyFocus:data];
     } else if (kind == 'p' && _clipboardEnabled) {
         NSString *text = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease];
         if (!text) return;
@@ -736,9 +909,14 @@ static int dialWiFi(NSString *host) {
 }
 
 - (void)resetDisplayControl {
+    [_brightness resetHost];
+    [self updateBrightnessSettings];
     _waitingForDisplay = NO;
     _displayFlags = 0;
     _displayPresented = 0;
+    _hasTap = _hasManualPointer = NO;
+    _field = CGRectNull;
+    [self layoutRemoteOverlays];
     [self updateDisplayMenu];
 }
 
@@ -755,6 +933,7 @@ static int dialWiFi(NSString *host) {
     if (![self hasEpoch:epoch]) return;
     _displayPresented = marker;
     _waitingForDisplay = NO;
+    [_brightness setDisplayReady:YES];
     [self updateDisplayMenu];
     uint32_t networkMarker = htonl(marker);
     dispatch_async(_input, ^{ [self send:'d' bytes:&networkMarker length:sizeof(networkMarker) epoch:epoch]; });
@@ -774,18 +953,77 @@ static int dialWiFi(NSString *host) {
     [self enqueue:'p' data:[text dataUsingEncoding:NSUTF8StringEncoding]];
 }
 
+- (CGRect)fallbackField {
+    if (_hasTap) return (CGRect){_lastTap, CGSizeZero};
+    return _hasManualPointer ? (CGRect){_manualPointer, CGSizeZero} : CGRectNull;
+}
+
+- (void)requestFocusRequiringHit:(BOOL)hit includePointer:(BOOL)pointer {
+    _focusRefresh++;
+    if (!_remoteControls || _waitingForDisplay || (!_extendedControls && !hit)) return;
+    uint8_t bytes[9] = {0};
+    uint32_t request = htonl(++_focusRequest);
+    memcpy(bytes, &request, sizeof(request));
+    if (_hasTap) {
+        put16(bytes + 4, (uint16_t)(_lastTap.x * 65535));
+        put16(bytes + 6, (uint16_t)(_lastTap.y * 65535));
+    }
+    bytes[8] = (hit ? 1 : 0) | (_hasTap ? 2 : 0) | (pointer && !_hasTap ? 4 : 0);
+    [self enqueue:'f' data:[NSData dataWithBytes:bytes length:_extendedControls ? 9 : 8]];
+}
+
+- (void)applyFocus:(NSData *)data {
+    const uint8_t *bytes = data.bytes;
+    uint8_t state = data.length == 4 ? 1 : bytes[4];
+    BOOL open = _keyboard.isFirstResponder;
+    if (state == 1) {
+        if (data.length == 13) {
+            CGFloat left = read16(bytes + 5) / 65535.0, top = read16(bytes + 7) / 65535.0;
+            CGFloat right = read16(bytes + 9) / 65535.0, bottom = read16(bytes + 11) / 65535.0;
+            _field = CGRectMake(left, top, MAX(0, right - left), MAX(0, bottom - top));
+        } else {
+            _field = [self fallbackField];
+        }
+        if (!open) {
+            _keyboardOpenedManually = NO;
+            [_keyboard becomeFirstResponder];
+        }
+    } else if (open) {
+        if (state == 3 && data.length == 9 && _keyboardOpenedManually) {
+            _manualPointer = CGPointMake(read16(bytes + 5) / 65535.0, read16(bytes + 7) / 65535.0);
+            _hasManualPointer = YES;
+        }
+        // A manually opened keyboard keeps its anchor when an editor exposes no editable AX element.
+        _field = _keyboardOpenedManually || state == 2 ? [self fallbackField] : CGRectNull;
+    }
+    if (open) [self animateRemoteOverlays:nil];
+}
+
+- (void)refreshFocusAfterKey {
+    if (!_keyboard.isFirstResponder || !_extendedControls) return;
+    NSUInteger refresh = ++_focusRefresh;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (refresh == _focusRefresh && _keyboard.isFirstResponder) [self requestFocusRequiringHit:NO includePointer:NO];
+    });
+}
+
 - (void)hideRemoteKeyboard {
     _focusRequest++;
-    if (_keyboard.isFirstResponder) {
-        [self setRemoteKeysVisible:NO];
-        [_keyboard resignFirstResponder];
-    }
+    _focusRefresh++;
+    _keyboardOpenedManually = _hasManualPointer = NO;
+    if (_keyboard.isFirstResponder) [_keyboard resignFirstResponder];
 }
 
 - (void)setRemoteKeysVisible:(BOOL)visible {
     _keys.hidden = !visible;
-    if (visible) [self layoutRemoteKeys];
-    else [_keys resetModifiers];
+    if (!visible) [_keys resetModifiers];
+}
+
+- (void)settingsPanelDidChangeAutoShowKeys:(BOOL)enabled {
+    _autoShowKeys = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@"AutoShowKeys"];
+    if (enabled && _keyboardVisible) [self setRemoteKeysVisible:YES];
+    [self animateRemoteOverlays:nil];
 }
 
 - (void)remoteMenuSelected:(IPSRemoteMenuAction)action {
@@ -793,10 +1031,17 @@ static int dialWiFi(NSString *host) {
     switch (action) {
         case IPSRemoteMenuKeyboard:
             if (_keyboard.isFirstResponder) [self hideRemoteKeyboard];
-            else if (_remoteControls) [_keyboard becomeFirstResponder];
+            else if (_remoteControls) {
+                _keyboardOpenedManually = YES;
+                _hasManualPointer = NO;
+                _field = [self fallbackField];
+                if ([_keyboard becomeFirstResponder]) [self requestFocusRequiringHit:NO includePointer:YES];
+                else _keyboardOpenedManually = NO;
+            }
             break;
         case IPSRemoteMenuKeys:
             [self setRemoteKeysVisible:_keys.hidden];
+            [self animateRemoteOverlays:nil];
             break;
         case IPSRemoteMenuSettings:
             [self hideRemoteKeyboard];
@@ -809,6 +1054,9 @@ static int dialWiFi(NSString *host) {
             [self hideRemoteKeyboard];
             [self setRemoteKeysVisible:NO];
             _waitingForDisplay = YES;
+            [_brightness setDisplayReady:NO];
+            _hasTap = _hasManualPointer = NO;
+            _field = CGRectNull;
             [self updateDisplayMenu];
             [self enqueue:'d' data:[NSData dataWithBytes:&target length:1]];
             break;
@@ -822,6 +1070,7 @@ static int dialWiFi(NSString *host) {
             [self setRemoteKeysVisible:NO];
             _clipboardEnabled = _clipboardTracked = NO;
             _remoteControls = NO;
+            [self resetAudioControl];
             [self resetDisplayControl];
             [_socketLock lock];
             _suspended = YES;
@@ -834,45 +1083,81 @@ static int dialWiFi(NSString *host) {
     }
 }
 
-- (void)layoutRemoteKeys {
+- (CGRect)keyboardInView {
+    if (!_keyboardVisible || !_video.window) return CGRectNull;
+    CGRect window = [_video.window convertRect:_keyboardScreenFrame fromWindow:nil];
+    return CGRectIntersection([_video convertRect:window fromView:_video.window], _video.bounds);
+}
+
+- (void)layoutRemoteOverlays {
     CGRect bounds = _video.bounds;
-    CGFloat bottom = _keyboardTop > 0 ? MIN(_keyboardTop, CGRectGetMaxY(bounds)) : CGRectGetMaxY(bounds);
+    CGRect keyboard = [self keyboardInView];
+    CGFloat bottom = CGRectIsNull(keyboard) ? CGRectGetMaxY(bounds) : CGRectGetMinY(keyboard);
     _keys.center = CGPointMake(CGRectGetMidX(bounds), bottom - 8 - _keys.bounds.size.height / 2);
-    _wheel.keyboardTop = _keyboardTop;
+    _wheel.keyboardTop = CGRectIsNull(keyboard) ? 0 : bottom;
+
+    CGFloat shift = 0;
+    CGRect fit = [_picture videoRect];
+    if (!CGRectIsNull(keyboard) && !CGRectIsNull(_field) && !CGRectIsEmpty(fit)) {
+        CGRect field = CGRectMake(fit.origin.x + _field.origin.x * fit.size.width,
+                                  fit.origin.y + _field.origin.y * fit.size.height,
+                                  _field.size.width * fit.size.width, _field.size.height * fit.size.height);
+        // A tap is the fallback when the Mac cannot report field bounds.
+        if (CGRectIsEmpty(field)) field = CGRectInset(field, -6, -16);
+        CGRect keys = _keys.hidden ? CGRectNull : _keys.frame;
+        if (CGRectIntersectsRect(field, keyboard) || CGRectIntersectsRect(field, keys)) {
+            CGFloat visibleBottom = bottom;
+            if (CGRectGetMinX(field) < CGRectGetMaxX(keys) && CGRectGetMaxX(field) > CGRectGetMinX(keys))
+                visibleBottom = CGRectGetMinY(keys);
+            shift = MAX(0, CGRectGetMaxY(field) - visibleBottom);
+        }
+    }
+    _picture.transform = CGAffineTransformMakeTranslation(0, -shift);
 }
 
 - (void)keyboardFrameChanged:(NSNotification *)note {
     if (!_keyboard.isFirstResponder) return;
-    NSDictionary *info = note.userInfo;
-    CGRect screen = [[info objectForKey:UIKeyboardFrameEndUserInfoKey] CGRectValue];
-    CGRect window = [_video.window convertRect:screen fromWindow:nil];
-    CGRect frame = [_video convertRect:window fromView:_video.window];
-    _keyboardTop = CGRectIntersectsRect(frame, _video.bounds) ? CGRectGetMinY(frame) : 0;
-    [self animateKeyLayout:info];
+    _keyboardScreenFrame = [[note.userInfo objectForKey:UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    BOOL wasVisible = _keyboardVisible;
+    _keyboardVisible = YES;
+    _keyboardVisible = !CGRectIsEmpty([self keyboardInView]);
+    if (_autoShowKeys && wasVisible != _keyboardVisible) [self setRemoteKeysVisible:_keyboardVisible];
+    [self animateRemoteOverlays:note.userInfo];
 }
 
 - (void)keyboardHidden:(NSNotification *)note {
-    if (_keyboardTop <= 0 && !_keyboard.isFirstResponder) return;
-    [self setRemoteKeysVisible:NO];
-    _keyboardTop = 0;
-    [self animateKeyLayout:note.userInfo];
+    if (!_keyboardVisible && !_keyboard.isFirstResponder) return;
+    _focusRequest++;
+    _focusRefresh++;
+    _keyboardVisible = _keyboardOpenedManually = _hasManualPointer = NO;
+    _field = CGRectNull;
+    if (_autoShowKeys) [self setRemoteKeysVisible:NO];
+    [self animateRemoteOverlays:note.userInfo];
 }
 
-- (void)animateKeyLayout:(NSDictionary *)info {
-    NSTimeInterval duration = [[info objectForKey:UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+- (void)animateRemoteOverlays:(NSDictionary *)info {
+    NSTimeInterval duration = info ? [[info objectForKey:UIKeyboardAnimationDurationUserInfoKey] doubleValue] : 0.2;
     UIViewAnimationOptions curve = [[info objectForKey:UIKeyboardAnimationCurveUserInfoKey] integerValue] << 16;
-    [UIView animateWithDuration:duration delay:0 options:curve | UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{ [self layoutRemoteKeys]; } completion:nil];
+    [UIView animateWithDuration:duration delay:0 options:curve | UIViewAnimationOptionBeginFromCurrentState |
+        UIViewAnimationOptionAllowUserInteraction animations:^{ [self layoutRemoteOverlays]; } completion:nil];
+}
+
+- (CGRect)presentedVideoRect {
+    CALayer *layer = (CALayer *)[_picture.layer presentationLayer] ?: _picture.layer;
+    CGRect fit = [_picture videoRect];
+    return CGRectOffset(fit, layer.frame.origin.x, layer.frame.origin.y);
 }
 
 - (void)remoteKeyPressed:(uint8_t)key {
     if (!_remoteControls) return;
     uint8_t bytes[] = {key, _keys.modifiers};
     [self enqueue:'k' data:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
+    [self refreshFocusAfterKey];
 }
 
 - (void)remoteKeyboardInserted:(NSString *)text {
     if (!_remoteControls || !text.length) return;
+    [self refreshFocusAfterKey];
     NSString *normalized = [[text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
                            stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
     NSArray *lines = [normalized componentsSeparatedByString:@"\n"];
@@ -911,11 +1196,11 @@ static int dialWiFi(NSString *host) {
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)r {
     CGPoint point = [r isKindOfClass:[IPSRemoteGestures class]] ?
         [(IPSRemoteGestures *)r remotePoint] : [r locationInView:_video];
-    return !_waitingForDisplay && !_panel.isOpen && CGRectContainsPoint([_video videoRect], point);
+    return !_waitingForDisplay && !_panel.isOpen && CGRectContainsPoint([self presentedVideoRect], point);
 }
 
 - (void)coordinates:(CGPoint)point into:(uint8_t *)out {
-    CGRect rect = [_video videoRect];
+    CGRect rect = [self presentedVideoRect];
     CGFloat x = rect.size.width ? (point.x - rect.origin.x) / rect.size.width : 0;
     CGFloat y = rect.size.height ? (point.y - rect.origin.y) / rect.size.height : 0;
     put16(out, (uint16_t)(MAX(0, MIN(1, x)) * 65535));
@@ -937,15 +1222,19 @@ static int dialWiFi(NSString *host) {
 }
 
 - (void)tapAt:(CGPoint)p {
-    [self mouse:0 point:p];
-    [self mouse:2 point:p];
-    if (_remoteControls && !_keyboard.isFirstResponder) {
-        uint8_t bytes[8];
-        uint32_t request = htonl(++_focusRequest);
-        memcpy(bytes, &request, sizeof(request));
-        [self coordinates:p into:bytes + sizeof(request)];
-        [self enqueue:'f' data:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
+    uint8_t bytes[5] = {0};
+    [self coordinates:p into:bytes + 1];
+    [self enqueue:'T' data:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
+    bytes[0] = 2;
+    [self enqueue:'T' data:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
+    _lastTap = CGPointMake(read16(bytes + 1) / 65535.0, read16(bytes + 3) / 65535.0);
+    _hasTap = YES;
+    BOOL open = _keyboard.isFirstResponder;
+    if (open && _keyboardOpenedManually) {
+        _field = [self fallbackField];
+        [self animateRemoteOverlays:nil];
     }
+    [self requestFocusRequiringHit:!open includePointer:NO];
 }
 
 - (void)drag:(UIPanGestureRecognizer *)r {
@@ -1011,7 +1300,7 @@ static int dialWiFi(NSString *host) {
 
 #if IPS_H264_TOUCH_PROBE
 - (void)runTouchProbe {
-    CGRect rect = [_video videoRect];
+    CGRect rect = [self presentedVideoRect];
     CGPoint p = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
     CGPoint q = CGPointMake(p.x + 47, p.y + 29);
     [self mouse:0 point:p];

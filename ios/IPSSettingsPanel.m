@@ -5,7 +5,19 @@ static const CGFloat kPanelWidth = 320.0;
 static const CGFloat kRowHeight = 44.0;
 static const NSTimeInterval kSlideDuration = 0.28;
 
-@interface IPSSettingsPanel () <UITextFieldDelegate>
+enum { BrightnessScopeMenu = 1, BrightnessCalibrationMenu };
+
+static const NSUInteger BrightnessModes = IPSBrightnessDuet | IPSBrightnessMirror;
+
+static NSUInteger brightnessScope(NSUInteger options) {
+    return (options & IPSBrightnessEnabled) ? options & BrightnessModes : 0;
+}
+
+static NSString *brightnessScopeTitle(NSUInteger scope) {
+    return [@[@"Off", @"Extended display", @"Mirror", @"Both modes"] objectAtIndex:scope];
+}
+
+@interface IPSSettingsPanel () <UITextFieldDelegate, UIActionSheetDelegate>
 @end
 
 @implementation IPSSettingsPanel {
@@ -23,6 +35,13 @@ static const NSTimeInterval kSlideDuration = 0.28;
 
     UITextField *_hostField;
     UISegmentedControl *_modeControl;
+    UISwitch *_autoShowKeys, *_systemAudio;
+    UIView *_brightnessSheet;
+    UIButton *_brightnessScope, *_brightnessCalibration;
+    UILabel *_brightnessScopeValue, *_brightnessDetail;
+    NSUInteger _brightnessOptions;
+    BOOL _canMatchBrightness, _canResetBrightness;
+    NSInteger _brightnessMatchIndex, _brightnessResetIndex;
 
     NSString *_host;
     BOOL _isOpen;
@@ -108,7 +127,20 @@ static const NSTimeInterval kSlideDuration = 0.28;
 
     y += 20;
     [self addReconnectButtonAtY:y];
+    y += 66;
+    if ([_delegate respondsToSelector:@selector(settingsPanelDidChangeSystemAudio:)]) {
+        _systemAudio = [self addSwitchAtY:y title:@"Stream system audio" action:@selector(systemAudioChanged:)];
+        _systemAudio.enabled = NO;
+        y += kRowHeight + 8;
+    }
+    if ([_delegate respondsToSelector:@selector(settingsPanelDidChangeAutoShowKeys:)]) {
+        _autoShowKeys = [self addSwitchAtY:y title:@"Show extra keys with keyboard" action:@selector(autoShowKeysChanged:)];
+        y += kRowHeight + 8;
+    }
     [self addVersionLabel];
+    if ([_delegate respondsToSelector:@selector(settingsPanelDidChangeBrightnessOptions:)]) {
+        [self buildBrightnessAtY:y];
+    }
 }
 
 /// Version at the bottom of the panel, read from Info.plist. To bump the
@@ -347,12 +379,152 @@ static void IPSShrinkToFit(UILabel *label) {
     [_sheet addSubview:button];
 }
 
+- (UISwitch *)addSwitchAtY:(CGFloat)y title:(NSString *)title action:(SEL)action {
+    return [self addSwitchAtY:y title:title action:action inView:_sheet];
+}
+
+- (UISwitch *)addSwitchAtY:(CGFloat)y title:(NSString *)title action:(SEL)action inView:(UIView *)view {
+    UIView *card = [self cardAtY:y height:kRowHeight inView:view];
+    UISwitch *control = [[[UISwitch alloc] initWithFrame:CGRectZero] autorelease];
+    control.center = CGPointMake(card.bounds.size.width - 14 - control.bounds.size.width / 2, kRowHeight / 2);
+    control.accessibilityLabel = title;
+    [control addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+    [card addSubview:control];
+
+    UILabel *label = [[[UILabel alloc] initWithFrame:CGRectMake(14, 0, CGRectGetMinX(control.frame) - 22, kRowHeight)] autorelease];
+    label.text = title;
+    label.font = [UIFont systemFontOfSize:15];
+    label.numberOfLines = 2;
+    label.textColor = [UIColor whiteColor];
+    label.backgroundColor = [UIColor clearColor];
+    [card addSubview:label];
+    return control;
+}
+
+- (UIButton *)brightnessButton:(NSString *)title atY:(CGFloat)y inView:(UIView *)view action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    button.frame = CGRectMake(20, y, kPanelWidth - 40, kRowHeight);
+    button.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.09];
+    button.layer.cornerRadius = 10;
+    button.titleLabel.font = [UIFont systemFontOfSize:15];
+    [button setTitle:title forState:UIControlStateNormal];
+    [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [button setTitleColor:[UIColor colorWithWhite:1 alpha:0.35] forState:UIControlStateDisabled];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [view addSubview:button];
+    return button;
+}
+
+- (void)buildBrightnessAtY:(CGFloat)y {
+    [self brightnessButton:@"Brightness…" atY:y inView:_sheet action:@selector(openBrightness)];
+    _brightnessSheet = [[[UIView alloc] initWithFrame:_sheet.bounds] autorelease];
+    _brightnessSheet.backgroundColor = _sheet.backgroundColor;
+    _brightnessSheet.autoresizingMask = UIViewAutoresizingFlexibleHeight;
+    _brightnessSheet.hidden = YES;
+    [_sheet addSubview:_brightnessSheet];
+
+    [self brightnessButton:@"‹ Settings" atY:24 inView:_brightnessSheet action:@selector(closeBrightness)];
+    _brightnessScope = [self brightnessButton:@"Sync brightness" atY:88
+        inView:_brightnessSheet action:@selector(chooseBrightnessScope:)];
+    _brightnessScope.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    _brightnessScope.contentEdgeInsets = UIEdgeInsetsMake(0, 14, 0, 14);
+    _brightnessScope.accessibilityLabel = @"Sync brightness with MacBook";
+    _brightnessScopeValue = [[[UILabel alloc] initWithFrame:CGRectMake(130, 0, 136, kRowHeight)] autorelease];
+    _brightnessScopeValue.font = [UIFont systemFontOfSize:13];
+    _brightnessScopeValue.textAlignment = NSTextAlignmentRight;
+    _brightnessScopeValue.textColor = [UIColor colorWithWhite:1 alpha:0.68];
+    _brightnessScopeValue.backgroundColor = [UIColor clearColor];
+    [_brightnessScope addSubview:_brightnessScopeValue];
+
+    _brightnessCalibration = [self brightnessButton:@"Calibration…" atY:140
+        inView:_brightnessSheet action:@selector(openBrightnessCalibration:)];
+    _brightnessDetail = [[[UILabel alloc] initWithFrame:CGRectMake(20, 193, kPanelWidth - 40, 50)] autorelease];
+    _brightnessDetail.font = [UIFont systemFontOfSize:13];
+    _brightnessDetail.textColor = [UIColor colorWithWhite:1 alpha:0.63];
+    _brightnessDetail.backgroundColor = [UIColor clearColor];
+    _brightnessDetail.numberOfLines = 2;
+    [_brightnessSheet addSubview:_brightnessDetail];
+}
+
+- (void)openBrightness { _brightnessSheet.hidden = NO; }
+- (void)closeBrightness { _brightnessSheet.hidden = YES; }
+
+- (void)chooseBrightnessScope:(UIButton *)sender {
+    UIActionSheet *sheet = [[[UIActionSheet alloc] initWithTitle:@"Sync brightness with MacBook"
+        delegate:self cancelButtonTitle:nil destructiveButtonTitle:nil otherButtonTitles:nil] autorelease];
+    sheet.tag = BrightnessScopeMenu;
+    NSUInteger current = brightnessScope(_brightnessOptions);
+    for (NSUInteger mode = 0; mode <= BrightnessModes; mode++) {
+        NSString *title = brightnessScopeTitle(mode);
+        [sheet addButtonWithTitle:mode == current ? [@"✓ " stringByAppendingString:title] : title];
+    }
+    sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"Cancel"];
+    [sheet showFromRect:sender.bounds inView:sender animated:YES];
+}
+
+- (void)openBrightnessCalibration:(UIButton *)sender {
+    UIActionSheet *sheet = [[[UIActionSheet alloc] initWithTitle:@"Brightness calibration"
+        delegate:self cancelButtonTitle:nil destructiveButtonTitle:nil otherButtonTitles:nil] autorelease];
+    sheet.tag = BrightnessCalibrationMenu;
+    _brightnessMatchIndex = _canMatchBrightness ? [sheet addButtonWithTitle:@"Match current levels"] : -1;
+    _brightnessResetIndex = _canResetBrightness ? [sheet addButtonWithTitle:@"Reset match"] : -1;
+    sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"Cancel"];
+    [sheet showFromRect:sender.bounds inView:sender animated:YES];
+}
+
+- (void)actionSheet:(UIActionSheet *)sheet clickedButtonAtIndex:(NSInteger)index {
+    if (index < 0 || index == sheet.cancelButtonIndex) return;
+    if (sheet.tag == BrightnessScopeMenu && (NSUInteger)index <= BrightnessModes) {
+        NSUInteger options = index == 0 ? _brightnessOptions & BrightnessModes : IPSBrightnessEnabled | (NSUInteger)index;
+        [_delegate settingsPanelDidChangeBrightnessOptions:options];
+    } else if (sheet.tag == BrightnessCalibrationMenu) {
+        if (index == _brightnessMatchIndex && _canMatchBrightness) {
+            [_delegate settingsPanelDidRequestBrightnessMatch];
+        } else if (index == _brightnessResetIndex && _canResetBrightness) {
+            [_delegate settingsPanelDidRequestBrightnessReset];
+        }
+    }
+}
+
+- (void)setBrightnessOptions:(NSUInteger)options detail:(NSString *)detail
+                     canMatch:(BOOL)canMatch canReset:(BOOL)canReset {
+    _brightnessOptions = options;
+    _canMatchBrightness = canMatch;
+    _canResetBrightness = canReset;
+    NSString *title = brightnessScopeTitle(brightnessScope(options));
+    _brightnessScopeValue.text = [title stringByAppendingString:@"  ›"];
+    _brightnessScope.accessibilityValue = title;
+    _brightnessCalibration.enabled = canMatch || canReset;
+    _brightnessDetail.text = detail;
+}
+
+- (void)setAutoShowKeys:(BOOL)enabled {
+    _autoShowKeys.on = enabled;
+}
+
+- (void)setSystemAudio:(BOOL)enabled available:(BOOL)available {
+    _systemAudio.on = enabled;
+    _systemAudio.enabled = available;
+}
+
+- (void)autoShowKeysChanged:(UISwitch *)control {
+    [_delegate settingsPanelDidChangeAutoShowKeys:control.on];
+}
+
+- (void)systemAudioChanged:(UISwitch *)control {
+    [_delegate settingsPanelDidChangeSystemAudio:control.on];
+}
+
 /// Dark card that settings rows sit on.
 - (UIView *)cardAtY:(CGFloat)y height:(CGFloat)height {
+    return [self cardAtY:y height:height inView:_sheet];
+}
+
+- (UIView *)cardAtY:(CGFloat)y height:(CGFloat)height inView:(UIView *)view {
     UIView *card = [[UIView alloc] initWithFrame:CGRectMake(20, y, kPanelWidth - 40, height)];
     card.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
     card.layer.cornerRadius = 10;
-    [_sheet addSubview:card];
+    [view addSubview:card];
     return [card autorelease];
 }
 
@@ -361,6 +533,7 @@ static void IPSShrinkToFit(UILabel *label) {
 - (void)open {
     if (_isOpen) return;
     _isOpen = YES;
+    _brightnessSheet.hidden = YES;
 
     _dimmer.userInteractionEnabled = YES;
 

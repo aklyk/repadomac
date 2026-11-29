@@ -51,8 +51,10 @@ after signing and installing it.
 The wire protocol is documented in the README under
 [Wire protocol](README.md#wire-protocol). If you change it:
 
-- Change the 8-byte magic (`IPSCRN03` → `IPSCRN04`) on both sides, so a mixed
-  pair fails clearly instead of misbehaving.
+- Negotiate optional H.264 records before sending them to a peer. Existing
+  hosts and viewers can keep using the records they support.
+- For an incompatible native JPEG protocol change, bump the 8-byte magic
+  (for example, `IPSCRN03` → `IPSCRN04`) on both sides.
 - Update the README section in the same pull request.
 - Don't weaken the pairing: the key and the PIN must never be sent in the
   clear, and the host must prove itself before the iPad answers.

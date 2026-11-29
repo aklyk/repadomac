@@ -42,6 +42,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private let keyboard = RemoteKeyboard()
     private let clipboard: RemoteClipboard
     private var capture: SCStream?
+    private var configuredFPS = 0
+    private var configuredAudio = false
+    private var audioOutputAttached = false
+    private var configurationUpdate: SCStream?
     private var pendingCapture: PendingCapture?
     private var encoder: VTCompressionSession?
     private var watchdog: DispatchSourceTimer?
@@ -56,12 +60,20 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stopped = false
     private var touchEnabled: Bool
     private var remoteControls = false
+    private var extendedControls = false
+    private var systemAudioEnabled = Settings.shared.systemAudioEnabled
+    private var wantsAudio: Bool { extendedControls && systemAudioEnabled }
     private var virtualDisplayID: CGDirectDisplayID?
     private var displayControls = false
     private var changingDisplay = false
     private var displayRevision: UInt32 = 0
     private var displayToPresent: UInt32 = 0
     private var publishedDisplayFlags: UInt8?
+    private var brightnessModes: UInt8 = 0
+    private var brightnessTimer: DispatchSourceTimer?
+    private var brightnessReading = false
+    private var brightnessSnapshot = false
+    private var lastBrightness: Data?
     private var inputBlocked: Bool { changingDisplay || displayToPresent != 0 }
     private var controlEpoch: UInt = 0
     private var focusRevision: UInt = 0
@@ -86,6 +98,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     var onLink: ((AppState.Connection?) -> Void)?
     var onModeRequest: ((Bool) -> Void)?
+    var onSystemAudioChanged: ((Bool) -> Void)?
     var onDisplayRequest: ((RemoteDisplaySource) -> Void)?
     var onStats: ((Double, Double, Double) -> Void)?
     var onError: ((String) -> Void)?
@@ -118,6 +131,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             appliedBitrate = bitrate
             let capture = makeCapture(for: source, fps: captureFPS)
             self.capture = capture
+            configuredFPS = captureFPS
             return (capture, source.size, targetFPS)
         }
         do {
@@ -169,12 +183,11 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let candidate else { return next.size }
 
         let previous: SCStream?
-        let updatedConfiguration: SCStreamConfiguration?
         do {
             try candidate.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await candidate.startCapture()
             try await waitForPicture(from: candidate)
-            (previous, updatedConfiguration) = try queue.sync {
+            previous = try queue.sync {
                 guard !stopped, let pending = pendingCapture, pending.stream === candidate else {
                     throw H264HostError("The display switch ended with the stream.")
                 }
@@ -185,6 +198,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
                 let previous = capture
                 capture = candidate
+                configuredFPS = pending.fps
+                configuredAudio = false
+                audioOutputAttached = false
+                configurationUpdate = nil
                 pendingCapture = nil
                 source = next
                 mouse.useDisplay(display.displayID)
@@ -201,15 +218,14 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let picture = pending.firstPicture, let image = picture.imageBuffer {
                     encode(picture, image: image, firstPictureOfSource: true)
                 }
-                let update = pending.fps == captureFPS ? nil : configuration(for: next, fps: captureFPS)
-                return (previous, update)
+                refreshCaptureConfiguration()
+                return previous
             }
         } catch {
             queue.sync { if pendingCapture?.stream === candidate { pendingCapture = nil } }
             try? await candidate.stopCapture()
             throw error
         }
-        if let updatedConfiguration { try? await candidate.updateConfiguration(updatedConfiguration) }
         try? await previous?.stopCapture()
         Log.info("H.264 source \(next.isBuiltIn ? "MacBook" : "virtual") \(next.width)×\(next.height)")
         return next.size
@@ -285,19 +301,79 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    func updateFPS(_ fps: Int, wifiFPS: Int) async {
-        let update: (SCStream, SCStreamConfiguration)? = queue.sync {
-            guard !stopped, targetFPS != fps || self.wifiFPS != wifiFPS else { return nil }
-            let oldCaptureRate = captureFPS
-            targetFPS = fps
+    func updateFPS(_ fps: Int, wifiFPS: Int) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.targetFPS != fps || self.wifiFPS != wifiFPS else { return }
+            self.targetFPS = fps
             self.wifiFPS = wifiFPS
-            nextPictureTime = -.infinity
-            updateEncoderRate()
-            guard oldCaptureRate != captureFPS, let capture else { return nil }
-            return (capture, configuration(for: source, fps: captureFPS))
+            self.nextPictureTime = -.infinity
+            self.updateEncoderRate()
+            self.refreshCaptureConfiguration()
         }
-        if let (capture, configuration) = update {
-            try? await capture.updateConfiguration(configuration)
+    }
+
+    func setSystemAudioEnabled(_ enabled: Bool) {
+        queue.async { [weak self] in self?.applySystemAudio(enabled) }
+    }
+
+    private func applySystemAudio(_ enabled: Bool) {
+        guard !stopped else { return }
+        if systemAudioEnabled != enabled {
+            systemAudioEnabled = enabled
+            Settings.shared.systemAudioEnabled = enabled
+            onSystemAudioChanged?(enabled)
+        }
+        announceSystemAudio()
+        refreshCaptureConfiguration()
+    }
+
+    private func announceSystemAudio() {
+        if extendedControls {
+            transport.send(RemoteControlRecord.audioSetting, Data([systemAudioEnabled ? 1 : 0]))
+        }
+    }
+
+    private func refreshCaptureConfiguration() {
+        guard !stopped, let capture, configurationUpdate == nil else { return }
+        let audio = wantsAudio
+        let fps = captureFPS
+        guard configuredAudio != audio || configuredFPS != fps else { return }
+        if audio && !audioOutputAttached {
+            do {
+                try capture.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+                audioOutputAttached = true
+            } catch {
+                onError?("Could not capture system audio: \(error.localizedDescription)")
+                applySystemAudio(false)
+                return
+            }
+        }
+
+        // FPS and audio share one configuration. Apply edits in order, including
+        // when the user changes a setting while a previous update is in flight.
+        let previousAudio = configuredAudio
+        configurationUpdate = capture
+        capture.updateConfiguration(configuration(for: source, fps: fps, audio: audio)) { [weak self, weak capture] error in
+            self?.queue.async { [weak self, weak capture] in
+                guard let self, let capture, !self.stopped, self.capture === capture else { return }
+                self.configurationUpdate = nil
+                self.configuredFPS = fps
+                self.configuredAudio = audio
+                if let error {
+                    self.onError?("Could not update the capture settings: \(error.localizedDescription)")
+                    if audio != previousAudio, audio && self.wantsAudio {
+                        self.configuredAudio = previousAudio
+                        self.applySystemAudio(false)
+                        return
+                    }
+                    if audio != previousAudio, !audio, self.audioOutputAttached {
+                        if (try? capture.removeStreamOutput(self, type: .audio)) != nil {
+                            self.audioOutputAttached = false
+                        }
+                    }
+                }
+                self.refreshCaptureConfiguration()
+            }
         }
     }
 
@@ -355,7 +431,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                  configuration: configuration(for: source, fps: fps), delegate: self)
     }
 
-    private func configuration(for source: CaptureSource, fps: Int) -> SCStreamConfiguration {
+    private func configuration(for source: CaptureSource, fps: Int, audio: Bool = false) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = source.width
         config.height = source.height
@@ -367,6 +443,11 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         config.queueDepth = 3
         config.showsCursor = true
         config.scalesToFit = true
+        if audio {
+            config.capturesAudio = true
+            config.sampleRate = H264Audio.sampleRate
+            config.channelCount = 1
+        }
         return config
     }
 
@@ -405,6 +486,11 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio {
+            guard stream === capture, wantsAudio, let packet = H264Audio.packet(sample) else { return }
+            sentBytes += transport.send(H264Audio.samples, packet)
+            return
+        }
         guard type == .screen, let image = sample.imageBuffer else { return }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
            let raw = attachments.first?[.status] as? Int, raw != SCFrameStatus.complete.rawValue { return }
@@ -458,8 +544,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             sentBytes += transport.send(0x48, header + avcc)     // H
         }
         guard lastConfig != nil else { wantsKeyframe = true; return }
+        let time = wantsAudio ? H264Audio.timestamp(sample.presentationTimeStamp) : nil
         let size = CMBlockBufferGetDataLength(block)
-        guard size > 0, size <= H264Wire.maxVideoBytes - 5 else { wantsKeyframe = true; return }
+        let headerSize = time == nil ? 5 : 9
+        guard size > 0, size <= H264Wire.maxVideoBytes - headerSize else { wantsKeyframe = true; return }
         var data = Data(count: size)
         let result = data.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: $0.baseAddress!) }
         guard result == noErr else { wantsKeyframe = true; return }
@@ -468,7 +556,13 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         unacknowledged.append(lastSequence)
         sentAt[lastSequence] = .now()
         encoded += 1
-        sentBytes += transport.send(0x56, H264Wire.be(lastSequence) + Data([keyframe ? 1 : 0]) + data)  // V
+        var header = H264Wire.be(lastSequence) + Data([keyframe ? 1 : 0])
+        var type: UInt8 = 0x56  // V
+        if let time {
+            header.append(H264Wire.be(time))
+            type = H264Audio.timedVideo
+        }
+        sentBytes += transport.send(type, header + data)
     }
 
     private func linkChanged(_ link: AppState.Connection?) {
@@ -477,9 +571,16 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         transportInUse = link
         controlEpoch &+= 1
         remoteControls = false
+        extendedControls = false
+        refreshCaptureConfiguration()
         displayControls = false
         displayToPresent = 0
         publishedDisplayFlags = nil
+        brightnessTimer?.cancel()
+        brightnessTimer = nil
+        brightnessModes = 0
+        brightnessSnapshot = false
+        lastBrightness = nil
         invalidateFocusCheck()
         announceRemoteControls()
         wantsKeyframe = true
@@ -574,6 +675,69 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         transport.send(RemoteControlRecord.display, Data([flags | (failed ? 8 : 0)]) + H264Wire.be(displayToPresent))
     }
 
+    private var brightnessMode: UInt8 {
+        let display = source.display.displayID
+        if source.isBuiltIn || CGDisplayIsInMirrorSet(display) != 0 { return 2 }
+        return display == virtualDisplayID ? 1 : 0
+    }
+
+    private func handleBrightness(_ data: Data) {
+        if data.isEmpty {
+            brightnessSnapshot = true
+        } else if data.count == 1, let modes = data.first, modes <= 3 {
+            brightnessModes = modes
+            lastBrightness = nil
+            if modes == 0 {
+                brightnessTimer?.cancel()
+                brightnessTimer = nil
+            } else if brightnessTimer == nil {
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(300))
+                timer.setEventHandler { [weak self] in self?.pollBrightness() }
+                brightnessTimer = timer
+                timer.resume()
+            }
+        } else {
+            return
+        }
+        pollBrightness()
+    }
+
+    private func pollBrightness() {
+        guard !stopped, clientReady else { return }
+        if !brightnessSnapshot && brightnessModes & brightnessMode == 0 {
+            sendBrightness(level: nil, snapshot: false)
+            return
+        }
+        guard !brightnessReading else { return }
+        brightnessReading = true
+        let snapshot = brightnessSnapshot
+        brightnessSnapshot = false
+        let epoch = controlEpoch
+        // The system brightness query can involve WindowServer. Keep it off
+        // the queue that encodes pictures and processes video acknowledgments.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let level = MacDisplayBrightness.readBuiltIn()
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                self.brightnessReading = false
+                if self.controlEpoch == epoch && !self.stopped {
+                    self.sendBrightness(level: level, snapshot: snapshot)
+                }
+                if self.brightnessSnapshot { self.pollBrightness() }
+            }
+        }
+    }
+
+    private func sendBrightness(level: UInt16?, snapshot: Bool) {
+        let mode = brightnessMode
+        let value = snapshot || brightnessModes & mode != 0 ? level : nil
+        let data = Data([mode | (snapshot ? 0x80 : 0)]) + H264Wire.be(value ?? UInt16.max)
+        guard snapshot || data != lastBrightness else { return }
+        if !snapshot { lastBrightness = data }
+        transport.send(RemoteControlRecord.brightness, data)
+    }
+
     private func controlInput(_ type: UInt8, _ data: Data) {
         if type == RemoteControlRecord.capabilities, data == Data([RemoteControlRecord.version]) {
             remoteControls = true
@@ -581,6 +745,20 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         guard remoteControls else { return }
+        if type == RemoteControlRecord.brightness {
+            handleBrightness(data)
+            return
+        }
+        if type == RemoteControlRecord.audioSetting {
+            if data.isEmpty {
+                extendedControls = true
+                announceSystemAudio()
+                refreshCaptureConfiguration()
+            } else if extendedControls, data.count == 1, let enabled = data.first, enabled <= 1 {
+                applySystemAudio(enabled != 0)
+            }
+            return
+        }
         if type == RemoteControlRecord.display {
             handleDisplayControl(data)
             return
@@ -603,18 +781,58 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             invalidateFocusCheck()
             keyboard.gesture(data, at: location)
         case RemoteControlRecord.focus:
-            guard data.count == 8, let location = mouse.point(for: data.suffix(4)) else { return }
-            let request = Data(data.prefix(4))
-            focusRevision &+= 1
-            let revision = focusRevision
-            keyboard.checkFocus(at: location) { [weak self] in
-                self?.queue.async { [weak self] in
-                    guard let self, self.focusRevision == revision, self.remoteControls, self.touchEnabled else { return }
-                    self.transport.send(RemoteControlRecord.focus, request)
-                }
-            }
+            checkKeyboardFocus(data)
         default:
             break
+        }
+    }
+
+    private func checkKeyboardFocus(_ data: Data) {
+        let extended = extendedControls && data.count == 9
+        guard extended || data.count == 8 else { return }
+        let options = extended ? data.last! : 3
+        let requireHit = options & 1 != 0
+        let location = options & 2 != 0 ? mouse.point(for: Data(data.dropFirst(4).prefix(4))) : nil
+        guard !requireHit || location != nil else { return }
+        let request = Data(data.prefix(4))
+        let bounds = CGDisplayBounds(source.display.displayID)
+        guard !bounds.isEmpty else { return }
+        let pointer = options & 4 != 0 && location == nil
+            ? CGEvent(source: nil).map { $0.location }.flatMap { bounds.contains($0) ? $0 : nil } : nil
+        focusRevision &+= 1
+        let revision = focusRevision
+        keyboard.checkFocus(at: location ?? pointer, requireHit: requireHit, on: bounds) { [weak self] focus in
+            self?.queue.async { [weak self] in
+                guard let self, self.focusRevision == revision, self.remoteControls, self.touchEnabled else { return }
+                var reply = request
+                if extended {
+                    func encodePoint(_ point: CGPoint) -> Data {
+                        func normalized(_ value: CGFloat) -> Data {
+                            H264Wire.be(UInt16((min(1, max(0, value)) * 65535).rounded()))
+                        }
+                        return normalized((point.x - bounds.minX) / bounds.width)
+                            + normalized((point.y - bounds.minY) / bounds.height)
+                    }
+                    if case .editable(let field?) = focus {
+                        reply.append(1)
+                        reply.append(encodePoint(field.origin))
+                        reply.append(encodePoint(CGPoint(x: field.maxX, y: field.maxY)))
+                    } else if let pointer {
+                        reply.append(3)
+                        reply.append(encodePoint(pointer))
+                    } else {
+                        switch focus {
+                        case .noneditable: reply.append(0)
+                        case .editable: reply.append(1)
+                        case .unknown: reply.append(2)
+                        }
+                    }
+                } else {
+                    // Legacy viewers only expect the request identifier on a positive hit.
+                    guard case .editable = focus else { return }
+                }
+                self.transport.send(RemoteControlRecord.focus, reply)
+            }
         }
     }
 

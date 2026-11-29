@@ -69,6 +69,7 @@ final class AppState: ObservableObject {
     @Published var clipboardSyncEnabled: Bool {
         didSet { Settings.shared.clipboardSyncEnabled = clipboardSyncEnabled; onClipboardSyncChanged?() }
     }
+    @Published var systemAudioEnabled = Settings.shared.systemAudioEnabled
     @Published var autoQuality: Bool {
         didSet { Settings.shared.autoQuality = autoQuality; onSettingsChanged?() }
     }
@@ -110,6 +111,7 @@ final class AppState: ObservableObject {
     var onCodecChanged: (() -> Void)?
     var onBitrateChanged: (() -> Void)?
     var onTouchChanged: (() -> Void)?
+    var onSystemAudioChanged: ((Bool) -> Void)?
     var onClipboardSyncChanged: (() -> Void)?
     var onForgetWiFi: (() -> Void)?
 

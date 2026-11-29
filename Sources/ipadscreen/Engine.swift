@@ -187,6 +187,12 @@ final class Engine {
                 self.setLinkMode(preferred ? .usb : .wifi)
             }
         }
+        host.onSystemAudioChanged = { [weak self, weak host] enabled in
+            DispatchQueue.main.async {
+                guard let self, let host, self.h264 === host else { return }
+                self.state?.systemAudioEnabled = enabled
+            }
+        }
         host.onDisplayRequest = { [weak self, weak host] target in
             Task { @MainActor in
                 guard let self, let host else { return }
@@ -263,6 +269,10 @@ final class Engine {
         h264?.setTouchEnabled(Settings.shared.touchEnabled)
     }
 
+    func setSystemAudioEnabled(_ enabled: Bool) {
+        if let h264 { h264.setSystemAudioEnabled(enabled) } else { Settings.shared.systemAudioEnabled = enabled }
+    }
+
     func applyClipboardSync() {
         h264?.refreshClipboardSync()
     }
@@ -308,7 +318,7 @@ final class Engine {
 
     /// Frame rate can change without interrupting the stream.
     func applyFrameRate() async {
-        await h264?.updateFPS(Settings.shared.fps, wifiFPS: Settings.shared.wifiFPS)
+        h264?.updateFPS(Settings.shared.fps, wifiFPS: Settings.shared.wifiFPS)
         await capture?.updateFrameRate(Settings.shared.fps)
     }
 

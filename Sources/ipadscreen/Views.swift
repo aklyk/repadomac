@@ -319,6 +319,15 @@ struct TouchControl: View {
                 .font(.system(size: 11))
             Toggle("Sync text clipboard", isOn: $state.clipboardSyncEnabled)
                 .font(.system(size: 11))
+            if state.codec == .h264 {
+                Toggle("Stream system audio", isOn: Binding(
+                    get: { state.systemAudioEnabled },
+                    set: {
+                        state.systemAudioEnabled = $0
+                        state.onSystemAudioChanged?($0)
+                    }))
+                    .font(.system(size: 11))
+            }
             if state.touchEnabled && !AXIsProcessTrusted() {
                 Button("Allow Accessibility…") {
                     let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary

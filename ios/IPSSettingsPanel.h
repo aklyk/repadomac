@@ -2,12 +2,24 @@
 
 @class IPSSettingsPanel;
 
+enum {
+    IPSBrightnessDuet = 1,
+    IPSBrightnessMirror = 2,
+    IPSBrightnessEnabled = 4
+};
+
 @protocol IPSSettingsPanelDelegate <NSObject>
 - (void)settingsPanelDidChangeHost:(NSString *)host;
 - (void)settingsPanelDidRequestReconnect;
 /// The user picked the link mode: USB (with Wi-Fi as fallback when no cable
 /// is attached) or Wi-Fi only. The same setting as on the Mac.
 - (void)settingsPanelDidSelectUSB:(BOOL)usb;
+@optional
+- (void)settingsPanelDidChangeAutoShowKeys:(BOOL)enabled;
+- (void)settingsPanelDidChangeSystemAudio:(BOOL)enabled;
+- (void)settingsPanelDidChangeBrightnessOptions:(NSUInteger)options;
+- (void)settingsPanelDidRequestBrightnessMatch;
+- (void)settingsPanelDidRequestBrightnessReset;
 @end
 
 /// Settings panel that slides in from the right edge of the screen.
@@ -31,6 +43,10 @@
 
 /// Reflects a link mode change made on the Mac, without calling the delegate.
 - (void)setUSBSelected:(BOOL)usb;
+- (void)setAutoShowKeys:(BOOL)enabled;
+- (void)setSystemAudio:(BOOL)enabled available:(BOOL)available;
+- (void)setBrightnessOptions:(NSUInteger)options detail:(NSString *)detail
+                     canMatch:(BOOL)canMatch canReset:(BOOL)canReset;
 
 /// Shows the address Bonjour found as the hint in the empty address field.
 - (void)setDiscoveredHost:(NSString *)host name:(NSString *)name;

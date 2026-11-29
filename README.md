@@ -13,12 +13,16 @@ from across the room.
 - **Switch screens from the iPad.** A swipe from the right edge opens the radial
   menu. Choose **MacBook** or **Virtual** to change sources in the same connection.
 - **Touch and type on the Mac.** The native iPad keyboard opens when you tap a
-  supported text field. The menu also opens it directly and provides an extra
-  row of modifier, arrow, Esc and Tab keys.
+  supported text field. If a field would be covered, the iPad pans the video
+  just enough to keep it visible. The menu also opens the keyboard directly.
+- **Stream Mac system audio.** Turn sound on or off from either device over
+  USB or encrypted Wi-Fi during an active session.
+- **Follow MacBook brightness.** Sync the iPad backlight in extended or mirror
+  mode, with an optional calibration to match how the panels look.
 - **Share text between devices.** Clipboard sync works in both directions and
   can be turned off in the Mac app.
 
-[Build and install](#build-and-install) · [First connection](#first-connection) · [Controls](#controls)
+[Build and install](#build-and-install) · [First connection](#first-connection) · [Controls](#controls) · [System audio](#system-audio) · [Brightness](#brightness)
 
 ## Measured performance
 
@@ -108,10 +112,50 @@ selection, keyboard, extra keys, settings and disconnect/reconnect.
 | Three fingers left / right | Switch Spaces |
 | Four-finger spread | Show Desktop |
 
-The extra keys panel supports latched Cmd, Option, Control and Shift. Tap a
-modifier again to release it. The panel hides with the keyboard and can also
-be opened on its own. **Sync text clipboard** in the Mac window or menu bar
-controls sharing of plain text up to 128 KiB.
+### Keyboard and extra keys
+
+Tap a supported Mac text field to open the iPad keyboard. If the field is
+covered, the iPad pans the picture to bring it above the keyboard and extra
+keys. Taps continue to reach the corresponding point on the Mac. The picture
+returns to its original position when the keyboard closes.
+
+If an app does not automatically open the keyboard, tap the field and choose
+**Keyboard** in the radial menu. RePadoMac uses the last tap as its fallback
+position. Before the first tap, it can use the Mac pointer on the streamed
+display.
+
+**Show extra keys with keyboard** is enabled by default in the iPad settings.
+You can turn it off and use the radial menu to open or close the panel
+independently. Tap Cmd, Option, Control or Shift again to release a latched
+modifier.
+
+**Sync text clipboard** in the Mac window or menu bar controls sharing of plain
+text up to 128 KiB.
+
+### System audio
+
+**Stream system audio** is off by default. Change it in the Mac window, the Mac
+menu bar panel, or the iPad settings. The Mac saves the choice and synchronizes
+it with the connected iPad. Audio plays through the usual Mac output and on
+the iPad. Video stays connected when you change the setting.
+
+The stream uses 24 kHz, 16-bit mono PCM. The iPad buffers a short run of audio
+samples for playback and uses their capture timing to present video. The Mac
+captures audio only while the setting is enabled and a compatible iPad is
+connected.
+
+### Brightness
+
+Open **Settings → Brightness → Sync brightness** on the iPad and choose
+**Off** (the default), **Extended display**, **Mirror**, or **Both modes**.
+RePadoMac follows the brightness of the built-in MacBook panel in either
+mode. On exit or disconnect it restores the earlier iPad brightness, unless
+you changed it on the iPad.
+
+**Calibration → Match current levels** saves a calibration point after you
+adjust both screens by eye. Turn sync off while adjusting them. **Reset
+match** returns to matching the two brightness sliders by percentage. The
+controls are available for native H.264 over USB or encrypted Wi-Fi.
 
 ## Connection settings
 
@@ -129,8 +173,25 @@ shows rendered FPS, decode time and the active connection.
 The H.264 host captures with ScreenCaptureKit and encodes with VideoToolbox.
 The iOS 6 client displays hardware-decoded NV12 frames through OpenGL ES. The
 transport uses type-and-length records, with a one-time USB pairing key
-authenticating Wi-Fi connections. Wireless video, input and clipboard records
-are encrypted and authenticated with AES-CBC and HMAC-SHA256.
+authenticating Wi-Fi connections. Wireless records are encrypted and
+authenticated with AES-CBC and HMAC-SHA256.
+
+- **Audio.** The iPad sends an empty `a` record to request the current audio
+  setting. The Mac replies with one byte, and the iPad can send that record
+  to change the setting. `U` carries a 32-bit big-endian capture timestamp
+  followed by signed 16-bit little-endian mono PCM at 24 kHz. Timed video uses
+  `v` with the same sequence and flags as `V`, then a 32-bit timestamp before
+  the H.264 bytes. Both timestamps count 24 kHz ticks from the capture clock.
+- **Keyboard focus.** After the extension handshake, an `f` reply can include
+  the editable region or pointer location as normalized display coordinates.
+  Earlier H.264 versions continue to use the original video and focus records.
+- **Brightness.** The iPad sends an `l` record with a one-byte mode mask.
+  Bit 0 enables the extended display and bit 1 enables mirroring. An empty
+  request asks for a one-time reading for calibration. The reply contains a
+  mode byte and a big-endian 16-bit level from 0 to 10,000. Mode values are
+  0 for other displays, 1 for the extended display, and 2 for mirroring. The
+  high bit marks a one-time reply. A level of `0xffff` indicates an unavailable
+  level or a mode outside the subscription.
 
 Wi-Fi advertises `_ips-h264._tcp` on TCP port 19778. The USB tunnel binds to
 loopback on port 19777. The Mac's **Forget** button clears wireless pairing.
