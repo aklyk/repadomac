@@ -22,7 +22,15 @@ from across the room.
 - **Share text between devices.** Clipboard sync works in both directions and
   can be turned off in the Mac app.
 
-[Build and install](#build-and-install) · [First connection](#first-connection) · [Controls](#controls) · [System audio](#system-audio) · [Brightness](#brightness)
+[Screenshots](#screenshots) · [Build and install](#build-and-install) · [First connection](#first-connection) · [Controls](#controls) · [System audio](#system-audio) · [Brightness](#brightness)
+
+## Screenshots
+
+| iPad mini as an extended display | RePadoMac on Mac |
+| --- | --- |
+| [![A sample notes workspace streamed to an iPad mini](assets/repadomac/screenshots/ipad.png)](assets/repadomac/screenshots/ipad.png) | [![The RePadoMac window showing connection, display, and streaming settings](assets/repadomac/screenshots/mac.png)](assets/repadomac/screenshots/mac.png) |
+
+The iPad shows a sample workspace. The Mac window shows illustrative stream statistics.
 
 ## Measured performance
 
