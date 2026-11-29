@@ -274,7 +274,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self else { return }
             self.touchEnabled = enabled
             if !enabled {
-                self.mouse.releaseButton()
+                self.mouse.releaseInputs()
                 self.invalidateFocusCheck()
             }
         }
@@ -590,7 +590,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         unacknowledged.removeAll(keepingCapacity: true)
         drawnFPS = 0
         decodeMS = 0
-        mouse.releaseButton()
+        mouse.releaseInputs()
         nextPictureTime = -.infinity
         if link != nil { updateEncoderRate() }
         onLink?(link)
@@ -615,7 +615,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             drawnFPS = drawn
             decodeMS = decode
             Log.debug("iPad \(stats)")
-        case 0x54, 0x52, 0x57, 0x5a:
+        case 0x54, 0x52, RemoteControlRecord.scroll, 0x5a:
             if touchEnabled && !inputBlocked {
                 if type == 0x52 || (type == 0x54 && data.first == 0) { invalidateFocusCheck() }
                 mouse.handle(type, data)
@@ -628,7 +628,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private func announceRemoteControls() {
         let enabled = remoteControls && Settings.shared.clipboardSyncEnabled
         if remoteControls {
-            transport.send(RemoteControlRecord.capabilities, Data([RemoteControlRecord.version, enabled ? 1 : 0]))
+            let flags = RemoteControlRecord.scrollPhasesFlag | (enabled ? RemoteControlRecord.clipboardFlag : 0)
+            transport.send(RemoteControlRecord.capabilities, Data([RemoteControlRecord.version, flags]))
         }
         let epoch = controlEpoch
         DispatchQueue.main.async { [clipboard, weak self] in
@@ -655,7 +656,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                   let target = data.first.flatMap(RemoteDisplaySource.init(rawValue:)),
                   let onDisplayRequest {
             changingDisplay = true
-            mouse.releaseButton()
+            mouse.releaseInputs()
             invalidateFocusCheck()
             onDisplayRequest(target)
         }

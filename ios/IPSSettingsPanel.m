@@ -42,6 +42,10 @@ static NSString *brightnessScopeTitle(NSUInteger scope) {
     NSUInteger _brightnessOptions;
     BOOL _canMatchBrightness, _canResetBrightness;
     NSInteger _brightnessMatchIndex, _brightnessResetIndex;
+    UIView *_scrollSheet;
+    UISlider *_scrollSensitivity;
+    UILabel *_scrollSensitivityValue;
+    UISwitch *_scrollAcceleration;
 
     NSString *_host;
     BOOL _isOpen;
@@ -140,6 +144,10 @@ static NSString *brightnessScopeTitle(NSUInteger scope) {
     [self addVersionLabel];
     if ([_delegate respondsToSelector:@selector(settingsPanelDidChangeBrightnessOptions:)]) {
         [self buildBrightnessAtY:y];
+        y += kRowHeight + 8;
+    }
+    if ([_delegate respondsToSelector:@selector(settingsPanelDidChangeScrollSensitivity:acceleration:)]) {
+        [self buildScrollAtY:y];
     }
 }
 
@@ -401,7 +409,7 @@ static void IPSShrinkToFit(UILabel *label) {
     return control;
 }
 
-- (UIButton *)brightnessButton:(NSString *)title atY:(CGFloat)y inView:(UIView *)view action:(SEL)action {
+- (UIButton *)settingsButton:(NSString *)title atY:(CGFloat)y inView:(UIView *)view action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
     button.frame = CGRectMake(20, y, kPanelWidth - 40, kRowHeight);
     button.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.09];
@@ -415,16 +423,20 @@ static void IPSShrinkToFit(UILabel *label) {
     return button;
 }
 
-- (void)buildBrightnessAtY:(CGFloat)y {
-    [self brightnessButton:@"Brightness…" atY:y inView:_sheet action:@selector(openBrightness)];
-    _brightnessSheet = [[[UIView alloc] initWithFrame:_sheet.bounds] autorelease];
-    _brightnessSheet.backgroundColor = _sheet.backgroundColor;
-    _brightnessSheet.autoresizingMask = UIViewAutoresizingFlexibleHeight;
-    _brightnessSheet.hidden = YES;
-    [_sheet addSubview:_brightnessSheet];
+- (UIView *)settingsSubpageWithBackAction:(SEL)action {
+    UIView *page = [[[UIView alloc] initWithFrame:_sheet.bounds] autorelease];
+    page.backgroundColor = _sheet.backgroundColor;
+    page.autoresizingMask = UIViewAutoresizingFlexibleHeight;
+    page.hidden = YES;
+    [_sheet addSubview:page];
+    [self settingsButton:@"‹ Settings" atY:24 inView:page action:action];
+    return page;
+}
 
-    [self brightnessButton:@"‹ Settings" atY:24 inView:_brightnessSheet action:@selector(closeBrightness)];
-    _brightnessScope = [self brightnessButton:@"Sync brightness" atY:88
+- (void)buildBrightnessAtY:(CGFloat)y {
+    [self settingsButton:@"Brightness…" atY:y inView:_sheet action:@selector(openBrightness)];
+    _brightnessSheet = [self settingsSubpageWithBackAction:@selector(closeBrightness)];
+    _brightnessScope = [self settingsButton:@"Sync brightness" atY:88
         inView:_brightnessSheet action:@selector(chooseBrightnessScope:)];
     _brightnessScope.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
     _brightnessScope.contentEdgeInsets = UIEdgeInsetsMake(0, 14, 0, 14);
@@ -436,7 +448,7 @@ static void IPSShrinkToFit(UILabel *label) {
     _brightnessScopeValue.backgroundColor = [UIColor clearColor];
     [_brightnessScope addSubview:_brightnessScopeValue];
 
-    _brightnessCalibration = [self brightnessButton:@"Calibration…" atY:140
+    _brightnessCalibration = [self settingsButton:@"Calibration…" atY:140
         inView:_brightnessSheet action:@selector(openBrightnessCalibration:)];
     _brightnessDetail = [[[UILabel alloc] initWithFrame:CGRectMake(20, 193, kPanelWidth - 40, 50)] autorelease];
     _brightnessDetail.font = [UIFont systemFontOfSize:13];
@@ -446,8 +458,68 @@ static void IPSShrinkToFit(UILabel *label) {
     [_brightnessSheet addSubview:_brightnessDetail];
 }
 
-- (void)openBrightness { _brightnessSheet.hidden = NO; }
+- (void)openBrightness {
+    [self bringSubpageToFront:_brightnessSheet];
+}
 - (void)closeBrightness { _brightnessSheet.hidden = YES; }
+
+- (void)buildScrollAtY:(CGFloat)y {
+    [self settingsButton:@"Scrolling…" atY:y inView:_sheet action:@selector(openScroll)];
+    _scrollSheet = [self settingsSubpageWithBackAction:@selector(closeScroll)];
+
+    UIView *card = [self cardAtY:88 height:76 inView:_scrollSheet];
+    UILabel *label = [[[UILabel alloc] initWithFrame:CGRectMake(14, 8, 170, 26)] autorelease];
+    label.text = @"Sensitivity";
+    label.font = [UIFont systemFontOfSize:15];
+    label.textColor = [UIColor whiteColor];
+    label.backgroundColor = [UIColor clearColor];
+    [card addSubview:label];
+
+    _scrollSensitivityValue = [[[UILabel alloc] initWithFrame:CGRectMake(184, 8, 82, 26)] autorelease];
+    _scrollSensitivityValue.font = [UIFont systemFontOfSize:13];
+    _scrollSensitivityValue.textColor = [UIColor colorWithWhite:1 alpha:0.68];
+    _scrollSensitivityValue.textAlignment = NSTextAlignmentRight;
+    _scrollSensitivityValue.backgroundColor = [UIColor clearColor];
+    [card addSubview:_scrollSensitivityValue];
+
+    _scrollSensitivity = [[[UISlider alloc] initWithFrame:CGRectMake(14, 34, 252, 38)] autorelease];
+    _scrollSensitivity.minimumValue = IPSScrollSensitivityMin;
+    _scrollSensitivity.maximumValue = IPSScrollSensitivityMax;
+    _scrollSensitivity.accessibilityLabel = @"Scroll sensitivity";
+    [_scrollSensitivity addTarget:self action:@selector(scrollSettingsChanged) forControlEvents:UIControlEventValueChanged];
+    [card addSubview:_scrollSensitivity];
+
+    _scrollAcceleration = [self addSwitchAtY:172 title:@"Scroll acceleration"
+        action:@selector(scrollSettingsChanged) inView:_scrollSheet];
+    _scrollAcceleration.accessibilityHint = @"Fast swipes scroll farther";
+}
+
+- (void)bringSubpageToFront:(UIView *)page {
+    [_hostField resignFirstResponder];
+    [_sheet bringSubviewToFront:page];
+    page.hidden = NO;
+}
+
+- (void)openScroll { [self bringSubpageToFront:_scrollSheet]; }
+- (void)closeScroll { _scrollSheet.hidden = YES; }
+
+- (void)showScrollSensitivity:(CGFloat)percent {
+    NSString *value = [NSString stringWithFormat:@"%.0f%%", (double)percent];
+    _scrollSensitivityValue.text = value;
+    _scrollSensitivity.accessibilityValue = value;
+}
+
+- (void)setScrollSensitivity:(CGFloat)percent acceleration:(BOOL)enabled {
+    _scrollSensitivity.value = percent;
+    _scrollAcceleration.on = enabled;
+    [self showScrollSensitivity:percent];
+}
+
+- (void)scrollSettingsChanged {
+    CGFloat percent = _scrollSensitivity.value;
+    [self showScrollSensitivity:percent];
+    [_delegate settingsPanelDidChangeScrollSensitivity:percent acceleration:_scrollAcceleration.on];
+}
 
 - (void)chooseBrightnessScope:(UIButton *)sender {
     UIActionSheet *sheet = [[[UIActionSheet alloc] initWithTitle:@"Sync brightness with MacBook"
@@ -534,6 +606,7 @@ static void IPSShrinkToFit(UILabel *label) {
     if (_isOpen) return;
     _isOpen = YES;
     _brightnessSheet.hidden = YES;
+    _scrollSheet.hidden = YES;
 
     _dimmer.userInteractionEnabled = YES;
 

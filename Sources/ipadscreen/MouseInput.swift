@@ -8,6 +8,7 @@ final class MouseInput {
     private let source = CGEventSource(stateID: .privateState)
     private var down = false
     private var at = CGPoint.zero
+    private var scrollAnchor: CGPoint?
     private var lastClickAt = Date.distantPast
     private var lastClickLocation = CGPoint.zero
     private var clickCount: Int64 = 1
@@ -15,12 +16,17 @@ final class MouseInput {
     init(displayID: CGDirectDisplayID) { self.displayID = displayID }
 
     func useDisplay(_ id: CGDirectDisplayID) {
-        releaseButton()
+        releaseInputs()
         displayID = id
         lastClickAt = .distantPast
     }
 
-    func releaseButton() {
+    func releaseInputs() {
+        releaseButton()
+        finishScroll(.cancelled)
+    }
+
+    private func releaseButton() {
         if down { post(.leftMouseUp); down = false }
     }
 
@@ -37,7 +43,7 @@ final class MouseInput {
     }
 
     func handle(_ type: UInt8, _ data: Data) {
-        guard enabled, CGDisplayIsActive(displayID) != 0 else { releaseButton(); return }
+        guard enabled, CGDisplayIsActive(displayID) != 0 else { releaseInputs(); return }
         let bounds = CGDisplayBounds(displayID)
         let bytes = Array(data)
         func word(_ i: Int) -> UInt16 { UInt16(bytes[i]) << 8 | UInt16(bytes[i + 1]) }
@@ -47,7 +53,7 @@ final class MouseInput {
             let point = point(1)
             switch bytes[0] {
             case 0:
-                releaseButton()
+                releaseInputs()
                 let now = Date()
                 let nearby = hypot(point.x - lastClickLocation.x, point.y - lastClickLocation.y) <= 5
                 clickCount = nearby && now.timeIntervalSince(lastClickAt) <= NSEvent.doubleClickInterval ? clickCount + 1 : 1
@@ -66,17 +72,21 @@ final class MouseInput {
             default: break
             }
         case 0x52 where bytes.count == 4:
-            releaseButton()
+            releaseInputs()
             at = point(0)
             post(.mouseMoved)
             post(.rightMouseDown, button: .right)
             post(.rightMouseUp, button: .right)
-        case 0x57 where bytes.count == 8:
-            at = point(4)
-            scroll(Int32(Int16(bitPattern: word(2))), Int32(Int16(bitPattern: word(0))))
+        case RemoteControlRecord.scroll where bytes.count == 8 || bytes.count == 9:
+            let v = Int32(Int16(bitPattern: word(2)))
+            let h = Int32(Int16(bitPattern: word(0)))
+            if bytes.count == 8 {
+                postScroll(v, h, at: point(4))
+            } else if let phase = CGScrollPhase(rawValue: UInt32(bytes[8])) {
+                scrollGesture(phase, v: v, h: h, at: point(4))
+            }
         case 0x5a where bytes.count == 6:
-            at = point(2)
-            scroll(Int32(Int16(bitPattern: word(0))), 0, flags: .maskCommand)
+            postScroll(Int32(Int16(bitPattern: word(0))), 0, at: point(2), flags: .maskCommand)
         default: break
         }
     }
@@ -88,11 +98,36 @@ final class MouseInput {
         event.post(tap: .cghidEventTap)
     }
 
-    private func scroll(_ v: Int32, _ h: Int32, flags: CGEventFlags = []) {
+    private func scrollGesture(_ phase: CGScrollPhase, v: Int32, h: Int32, at point: CGPoint) {
+        switch phase {
+        case .began:
+            finishScroll(.cancelled)
+            scrollAnchor = point
+            postScroll(0, 0, at: point, phase: .began)
+        case .changed:
+            if let scrollAnchor, v != 0 || h != 0 {
+                postScroll(v, h, at: scrollAnchor, phase: .changed)
+            }
+        case .ended, .cancelled:
+            finishScroll(phase)
+        default:
+            break
+        }
+    }
+
+    private func finishScroll(_ phase: CGScrollPhase) {
+        guard let scrollAnchor else { return }
+        self.scrollAnchor = nil
+        postScroll(0, 0, at: scrollAnchor, phase: phase)
+    }
+
+    private func postScroll(_ v: Int32, _ h: Int32, at point: CGPoint,
+                            flags: CGEventFlags = [], phase: CGScrollPhase? = nil) {
         guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
                                   wheel1: v, wheel2: h, wheel3: 0) else { return }
-        event.location = at
+        event.location = point
         event.flags = flags
+        if let phase { event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue)) }
         event.post(tap: .cghidEventTap)
     }
 }

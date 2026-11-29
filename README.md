@@ -6,12 +6,16 @@ RePadoMac uses hardware H.264 decoding on the iPad. Extend your Mac desktop
 onto the tablet, or use the same tablet to view and control the MacBook screen
 from across the room.
 
-- **60 FPS over USB.** Use a 1024×768 virtual display at the iPad mini's native resolution.
+- **Up to 60 FPS over USB.** Use a 1024×768 virtual display at the iPad mini's native resolution.
 - **Automatic Wi-Fi fallback.** Pair once over USB. Unplugging the cable switches
   to encrypted Wi-Fi and applies its own FPS limit and bitrate. Plugging it back
   in returns to USB.
-- **Switch screens from the iPad.** A swipe from the right edge opens the radial
+- **Switch screens from the iPad.** A swipe from either side opens the radial
   menu. Choose **MacBook** or **Virtual** to change sources in the same connection.
+- **Zoom into a region.** Choose the magnifying glass and drag a rectangle on the
+  iPad. Touch continues to control the corresponding part of the Mac display.
+- **Adjust two-finger scrolling.** Set scroll sensitivity and optional
+  acceleration on the iPad.
 - **Touch and type on the Mac.** The native iPad keyboard opens when you tap a
   supported text field. If a field would be covered, the iPad pans the video
   just enough to keep it visible. The menu also opens the keyboard directly.
@@ -22,7 +26,7 @@ from across the room.
 - **Share text between devices.** Clipboard sync works in both directions and
   can be turned off in the Mac app.
 
-[Screenshots](#screenshots) · [Build and install](#build-and-install) · [First connection](#first-connection) · [Controls](#controls) · [System audio](#system-audio) · [Brightness](#brightness)
+[Screenshots](#screenshots) · [Build and install](#build-and-install) · [First connection](#first-connection) · [Controls](#controls) · [Region Zoom](#region-zoom) · [System audio](#system-audio) · [Brightness](#brightness)
 
 ## Screenshots
 
@@ -37,6 +41,9 @@ with macOS Sequoia.
 | --- | ---: | ---: |
 | BetterDisplay virtual screen | 1024×768 | 60 |
 | Built-in MacBook screen | 1024×640 | 60 |
+
+A follow-up USB run with the current viewer showed the full 1024×768 virtual
+display at a median of 59 FPS with zero decode errors.
 
 Switching sources took **0.35–0.49 seconds** from lifting a finger in the menu
 to the first new frame on the iPad in USB and Wi-Fi tests. The Mac scales the
@@ -87,6 +94,14 @@ jailbroken iPad with your package manager or `dpkg -i` over SSH. If the icon
 needs refreshing, run `su mobile -c /usr/bin/uicache` on the iPad. Open
 **RePadoMac** on its Home Screen.
 
+### Upgrading from the previous app identifier
+
+The Mac app, iPad app and iPad package use `com.aklyk.repadomac`. The apps
+import settings and Wi-Fi pairing on first launch. macOS may ask you to
+grant Screen Recording and Accessibility again. The iPad package replaces
+the old package. If two icons appear after refreshing the Home Screen,
+restart SpringBoard once to clear the old entry.
+
 ## First connection
 
 1. In BetterDisplay, connect a **1024×768, 60 Hz** virtual display and set it to
@@ -102,9 +117,10 @@ doesn't find the Mac, enter its IP address in the iPad settings.
 
 ## Controls
 
-Swipe inward from the right edge, slide to a radial menu sector, then release.
-Return to the centre before releasing to cancel. The menu holds screen
-selection, keyboard, extra keys, settings and disconnect/reconnect.
+Swipe inward from the left or right edge, slide to a menu sector, and release.
+Return to the centre before releasing to cancel. Both edges offer the same
+controls for screen selection, Region Zoom, keyboard, extra keys, settings and
+disconnecting or reconnecting.
 
 | Gesture | Mac action |
 | --- | --- |
@@ -115,6 +131,24 @@ selection, keyboard, extra keys, settings and disconnect/reconnect.
 | Three fingers up / down | Mission Control / Launchpad, where available |
 | Three fingers left / right | Switch Spaces |
 | Four-finger spread | Show Desktop |
+
+On the iPad, open **Settings → Scrolling…** to set two-finger scroll sensitivity
+from 5% to 100% (40% by default). **Scroll acceleration** is off by default.
+Enable it to make faster swipes move the page farther. The iPad saves both
+settings and applies changes immediately.
+
+### Region Zoom
+
+Pick the magnifying glass and drag a rectangle on the picture. The rest of
+the picture dims while you select. Release to fit the selected area to the iPad
+screen while keeping its proportions. A tap or a small rectangle cancels the
+selection.
+
+Touch input maps to the corresponding part of the Mac display while zoomed.
+Clicking, scrolling and opening the keyboard or radial menu keep the zoom
+active. Choose the magnifying glass with a minus sign to reset immediately.
+Changing the streamed display or using a gesture for Mission Control,
+Launchpad, Spaces, or Show Desktop also resets the zoom.
 
 ### Keyboard and extra keys
 
@@ -189,6 +223,12 @@ authenticated with AES-CBC and HMAC-SHA256.
 - **Keyboard focus.** After the extension handshake, an `f` reply can include
   the editable region or pointer location as normalized display coordinates.
   Earlier H.264 versions continue to use the original video and focus records.
+- **Scrolling.** In the `c` capabilities reply, bit 1 of the flags byte
+  advertises support for scroll phases. The `W` record contains two signed
+  16-bit deltas (horizontal and vertical) followed by two unsigned 16-bit
+  normalized coordinates, all big-endian. With phase support it appends
+  one byte (1 for begin, 2 for change, 4 for end, 8 for cancel). Older peers
+  use the eight-byte record.
 - **Brightness.** The iPad sends an `l` record with a one-byte mode mask.
   Bit 0 enables the extended display and bit 1 enables mirroring. An empty
   request asks for a one-time reading for calibration. The reply contains a

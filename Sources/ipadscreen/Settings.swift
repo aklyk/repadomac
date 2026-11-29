@@ -42,6 +42,7 @@ final class Settings {
     }
 
     private init() {
+        migrateLegacySettings()
         defaults.register(defaults: [
             Key.fps: 60,
             Key.codec: ScreenCodec.h264.rawValue,
@@ -59,6 +60,24 @@ final class Settings {
             Key.useUSB: true,
             Key.port: 8765,
         ])
+    }
+
+    private func migrateLegacySettings() {
+        let domain = "com.aklyk.repadomac"
+        guard Bundle.main.bundleIdentifier == domain else { return }
+        var current = defaults.persistentDomain(forName: domain) ?? [:]
+        let marker = "migratedLegacySettings"
+        guard current[marker] as? Bool != true else { return }
+
+        let legacy = defaults.persistentDomain(forName: "com.george.ipadscreen.h264mac") ?? [:]
+        let keys = [Key.fps, Key.quality, Key.autoQuality, Key.scale, Key.useUSB, Key.displayID, Key.port,
+                    Key.pairingCode, Key.pairedDevices, Key.codec, Key.wifiFPS, Key.usbBitrate, Key.wifiBitrate,
+                    Key.touchEnabled, Key.clipboardSyncEnabled, Key.systemAudioEnabled, Key.h264Devices]
+        for key in keys where current[key] == nil {
+            current[key] = legacy[key]
+        }
+        current[marker] = true
+        defaults.setPersistentDomain(current, forName: domain)
     }
 
     // MARK: - Settings

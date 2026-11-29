@@ -5,13 +5,15 @@ typedef NS_ENUM(NSUInteger, IPSRemoteMenuAction) {
     IPSRemoteMenuKeys,
     IPSRemoteMenuSettings,
     IPSRemoteMenuDisconnect,
-    IPSRemoteMenuDisplay
+    IPSRemoteMenuDisplay,
+    IPSRemoteMenuRegionZoom
 };
 
 @protocol IPSRemoteOverlayDelegate <NSObject>
 - (void)remoteMenuSelected:(IPSRemoteMenuAction)action;
 - (void)remoteKeyboardInserted:(NSString *)text;
 - (void)remoteKeyPressed:(uint8_t)key;
+- (void)remoteRegionSelected:(CGRect)rect;
 @end
 
 enum {
@@ -35,12 +37,19 @@ enum {
 - (void)resetModifiers;
 @end
 
-/// Captures touches starting in the right-edge strip. Its animated wheel stays
+/// Captures touches starting in either edge strip. Its animated wheel stays
 /// in this overlay while the video view and its coordinate space stay fixed.
 @interface IPSRemoteMenu : UIView
 @property (nonatomic, assign) id<IPSRemoteOverlayDelegate> delegate;
 @property (nonatomic) BOOL disconnected;
 @property (nonatomic) BOOL offersDisplaySwitch;
 @property (nonatomic) BOOL showingMacBook;
+@property (nonatomic) BOOL regionZoomed;
 @property (nonatomic) CGFloat keyboardTop;
+@end
+
+@interface IPSRegionSelection : UIView
+@property (nonatomic, assign) id<IPSRemoteOverlayDelegate> delegate;
+- (void)beginWithinRect:(CGRect)rect;
+- (void)cancel;
 @end

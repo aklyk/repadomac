@@ -3,6 +3,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import "Decoder.h"
 #import "VideoView.h"
+#import "RegionZoom.h"
 #import "Channel.h"
 #import "IPSDiscovery.h"
 #import "IPSCrypto.h"
@@ -31,6 +32,14 @@ typedef struct {
     BOOL timed;
 } Picture;
 enum { RemoteControlVersion = 1, MaxClipboardBytes = 128 * 1024, MaxKeyboardBytes = 4096 };
+enum { ScrollPhases = 1 << 1 };
+typedef NS_ENUM(uint8_t, IPSScrollPhase) {
+    IPSScrollUnphased = 0, IPSScrollBegan = 1, IPSScrollChanged = 2, IPSScrollEnded = 4, IPSScrollCancelled = 8
+};
+static NSString *const ScrollSensitivityKey = @"ScrollSensitivity";
+static NSString *const ScrollAccelerationKey = @"ScrollAcceleration";
+// Store sensitivity in the original units so saved values keep their gain.
+static const CGFloat ScrollSensitivityPerPercent = 0.65;
 enum { DisplayBuiltInAvailable = 1, DisplayVirtualAvailable = 2, DisplayShowingBuiltIn = 4, DisplaySwitchFailed = 8 };
 
 static BOOL readAll(int fd, void *buffer, size_t count) {
@@ -162,6 +171,7 @@ static int dialWiFi(NSString *host) {
     IPSDiscovery *_discovery;
     IPSSettingsPanel *_panel;
     IPSRemoteMenu *_wheel;
+    IPSRegionSelection *_regionSelection;
     IPSRemoteKeyboard *_keyboard;
     IPSRemoteKeys *_keys;
     NSString *_deviceID, *_key, *_pairedHost, *_manualHost, *_discoveredHost;
@@ -202,6 +212,10 @@ static int dialWiFi(NSString *host) {
     CADisplayLink *_displayLink;
     BOOL _mouseDown;
     CGPoint _lastDown;
+    CGFloat _scrollSensitivity;
+    BOOL _scrollAcceleration;
+    BOOL _supportsScrollPhases, _scrollActive, _phasedScroll;
+    CGPoint _scrollPoint, _scrollRemainder;
 }
 
 - (void)loadView {
@@ -250,8 +264,14 @@ static int dialWiFi(NSString *host) {
     _key = [[defaults stringForKey:@"PairedKey"] copy];
     _pairedHost = [[defaults stringForKey:@"PairedHost"] copy];
     _manualHost = [[defaults stringForKey:@"ManualHost"] copy];
-    [defaults registerDefaults:@{@"AutoShowKeys": @YES}];
+    [defaults registerDefaults:@{@"AutoShowKeys": @YES,
+                                ScrollSensitivityKey: @(IPSScrollSensitivityDefault * ScrollSensitivityPerPercent),
+                                ScrollAccelerationKey: @NO}];
     _autoShowKeys = [defaults boolForKey:@"AutoShowKeys"];
+    CGFloat scrollSensitivity = MAX(IPSScrollSensitivityMin * ScrollSensitivityPerPercent,
+        MIN(IPSScrollSensitivityMax * ScrollSensitivityPerPercent, [defaults doubleForKey:ScrollSensitivityKey]));
+    _scrollSensitivity = scrollSensitivity / 100.0;
+    _scrollAcceleration = [defaults boolForKey:ScrollAccelerationKey];
     _field = CGRectNull;
     _preferredUSB = [defaults objectForKey:@"PreferUSB"] ? [defaults boolForKey:@"PreferUSB"] : YES;
     _keyboard = [[[IPSRemoteKeyboard alloc] initWithFrame:CGRectMake(0, 0, 1, 1)] autorelease];
@@ -272,7 +292,11 @@ static int dialWiFi(NSString *host) {
     [_panel presentInView:_video edgeHandle:NO];
     [_panel setAutoShowKeys:_autoShowKeys];
     [_panel setUSBSelected:_preferredUSB];
+    [_panel setScrollSensitivity:scrollSensitivity / ScrollSensitivityPerPercent acceleration:_scrollAcceleration];
     [_panel release];
+    _regionSelection = [[[IPSRegionSelection alloc] initWithFrame:_video.bounds] autorelease];
+    _regionSelection.delegate = self;
+    [_video addSubview:_regionSelection];
     _discovery = [[IPSDiscovery alloc] initWithServiceType:@"_ips-h264._tcp."];
     _discovery.delegate = self;
     [_discovery start];
@@ -319,6 +343,8 @@ static int dialWiFi(NSString *host) {
 
 - (void)inactive:(NSNotification *)note {
     [self releaseTouch];
+    [self finishScroll:IPSScrollCancelled];
+    [_regionSelection cancel];
     _focusRequest++;
     [_audio setPlaying:NO bufferDuration:0];
     [_brightness setForeground:NO];
@@ -775,9 +801,13 @@ static int dialWiFi(NSString *host) {
     }
     [_frameLock unlock];
     if (buffer) {
+        if (presentation && presentation != _displayPresented) [self resetRegionZoom];
         CGSize previousSize = _picture.videoSize;
         BOOL drawn = [_picture displayVideo:buffer];
-        if (!CGSizeEqualToSize(previousSize, _picture.videoSize)) [self layoutRemoteOverlays];
+        if (!CGSizeEqualToSize(previousSize, _picture.videoSize)) {
+            [_regionSelection cancel];
+            [self layoutRemoteOverlays];
+        }
         if (drawn) {
             _shown++;
             _drawTotal += CFAbsoluteTimeGetCurrent() - now;
@@ -866,7 +896,9 @@ static int dialWiFi(NSString *host) {
         BOOL firstControls = !_remoteControls;
         _remoteControls = YES;
         if (firstControls) [self sendBrightnessSubscription];
-        _clipboardEnabled = (((const uint8_t *)data.bytes)[1] & 1) != 0;
+        uint8_t flags = ((const uint8_t *)data.bytes)[1];
+        _clipboardEnabled = (flags & 1) != 0;
+        _supportsScrollPhases = (flags & ScrollPhases) != 0;
         if (_clipboardEnabled) {
             if (_clipboardTracked) [self pasteboardChanged:nil];
             else _pasteboardChangeCount = [UIPasteboard generalPasteboard].changeCount;
@@ -884,8 +916,12 @@ static int dialWiFi(NSString *host) {
     } else if (kind == 'd') {
         const uint8_t *bytes = data.bytes;
         uint32_t marker = read32(bytes + 1);
+        BOOL sourceChanged = (marker && marker != _displayPresented) ||
+            (_displayFlags && ((_displayFlags ^ bytes[0]) & DisplayShowingBuiltIn));
+        if (sourceChanged) [self resetRegionZoom];
         _displayFlags = bytes[0];
         _waitingForDisplay = marker && marker != _displayPresented;
+        if (_waitingForDisplay) _scrollActive = NO;
         [_brightness setDisplayReady:!_waitingForDisplay];
         [self updateDisplayMenu];
         if (_displayFlags & DisplaySwitchFailed) {
@@ -909,6 +945,8 @@ static int dialWiFi(NSString *host) {
 }
 
 - (void)resetDisplayControl {
+    [self resetRegionZoom];
+    _supportsScrollPhases = _scrollActive = NO;
     [_brightness resetHost];
     [self updateBrightnessSettings];
     _waitingForDisplay = NO;
@@ -1026,8 +1064,61 @@ static int dialWiFi(NSString *host) {
     [self animateRemoteOverlays:nil];
 }
 
+- (void)settingsPanelDidChangeScrollSensitivity:(CGFloat)percent acceleration:(BOOL)enabled {
+    CGFloat scrollSensitivity = percent * ScrollSensitivityPerPercent;
+    _scrollSensitivity = scrollSensitivity / 100.0;
+    _scrollAcceleration = enabled;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setDouble:scrollSensitivity forKey:ScrollSensitivityKey];
+    [defaults setBool:enabled forKey:ScrollAccelerationKey];
+}
+
+- (void)beginRegionSelection {
+    if (_waitingForDisplay || !_label.hidden) return;
+    CGRect visible = _video.bounds;
+    CGRect keyboard = [self keyboardInView];
+    if (!CGRectIsNull(keyboard)) {
+        CGFloat bottom = _keys.hidden ? CGRectGetMinY(keyboard) : CGRectGetMinY(_keys.frame);
+        visible.size.height = MAX(0, bottom - visible.origin.y);
+    }
+    CGRect limit = CGRectIntersection([self presentedVideoRect], visible);
+    if (CGRectIsEmpty(limit)) return;
+    for (UIGestureRecognizer *recognizer in _video.gestureRecognizers) {
+        if (recognizer.enabled) {
+            recognizer.enabled = NO;
+            recognizer.enabled = YES;
+        }
+    }
+    [_regionSelection beginWithinRect:limit];
+}
+
+- (void)setZoomRegion:(CGRect)region {
+    if (CGRectEqualToRect(_picture.sourceRegion, region)) return;
+    [self releaseTouch];
+    [self finishScroll:IPSScrollCancelled];
+    _picture.sourceRegion = region;
+    _wheel.regionZoomed = !CGRectEqualToRect(_picture.sourceRegion, IPSFullVideoRegion());
+    [self layoutRemoteOverlays];
+}
+
+- (void)resetRegionZoom {
+    [_regionSelection cancel];
+    [self setZoomRegion:IPSFullVideoRegion()];
+}
+
+- (void)remoteRegionSelected:(CGRect)rect {
+    CGRect viewport = [self presentedVideoRect];
+    if (CGRectIsEmpty(viewport)) return;
+    CGRect region = _picture.sourceRegion;
+    CGPoint start = IPSSourcePoint(rect.origin, viewport, region);
+    CGPoint end = IPSSourcePoint(CGPointMake(CGRectGetMaxX(rect), CGRectGetMaxY(rect)), viewport, region);
+    if (end.x > start.x && end.y > start.y)
+        [self setZoomRegion:CGRectMake(start.x, start.y, end.x - start.x, end.y - start.y)];
+}
+
 - (void)remoteMenuSelected:(IPSRemoteMenuAction)action {
     [self releaseTouch];
+    [self finishScroll:IPSScrollCancelled];
     switch (action) {
         case IPSRemoteMenuKeyboard:
             if (_keyboard.isFirstResponder) [self hideRemoteKeyboard];
@@ -1048,9 +1139,14 @@ static int dialWiFi(NSString *host) {
             [self setRemoteKeysVisible:NO];
             [_panel open];
             break;
+        case IPSRemoteMenuRegionZoom:
+            if (_wheel.regionZoomed) [self resetRegionZoom];
+            else [self beginRegionSelection];
+            break;
         case IPSRemoteMenuDisplay: {
             if (!_wheel.offersDisplaySwitch) break;
             uint8_t target = _wheel.showingMacBook ? 0 : 1;
+            [self resetRegionZoom];
             [self hideRemoteKeyboard];
             [self setRemoteKeysVisible:NO];
             _waitingForDisplay = YES;
@@ -1099,11 +1195,10 @@ static int dialWiFi(NSString *host) {
     CGFloat shift = 0;
     CGRect fit = [_picture videoRect];
     if (!CGRectIsNull(keyboard) && !CGRectIsNull(_field) && !CGRectIsEmpty(fit)) {
-        CGRect field = CGRectMake(fit.origin.x + _field.origin.x * fit.size.width,
-                                  fit.origin.y + _field.origin.y * fit.size.height,
-                                  _field.size.width * fit.size.width, _field.size.height * fit.size.height);
+        CGRect field = IPSProjectSourceRect(_field, fit, _picture.sourceRegion);
         // A tap is the fallback when the Mac cannot report field bounds.
         if (CGRectIsEmpty(field)) field = CGRectInset(field, -6, -16);
+        if (_wheel.regionZoomed) field = CGRectIntersection(field, fit);
         CGRect keys = _keys.hidden ? CGRectNull : _keys.frame;
         if (CGRectIntersectsRect(field, keyboard) || CGRectIntersectsRect(field, keys)) {
             CGFloat visibleBottom = bottom;
@@ -1117,6 +1212,7 @@ static int dialWiFi(NSString *host) {
 
 - (void)keyboardFrameChanged:(NSNotification *)note {
     if (!_keyboard.isFirstResponder) return;
+    [_regionSelection cancel];
     _keyboardScreenFrame = [[note.userInfo objectForKey:UIKeyboardFrameEndUserInfoKey] CGRectValue];
     BOOL wasVisible = _keyboardVisible;
     _keyboardVisible = YES;
@@ -1127,6 +1223,7 @@ static int dialWiFi(NSString *host) {
 
 - (void)keyboardHidden:(NSNotification *)note {
     if (!_keyboardVisible && !_keyboard.isFirstResponder) return;
+    [_regionSelection cancel];
     _focusRequest++;
     _focusRefresh++;
     _keyboardVisible = _keyboardOpenedManually = _hasManualPointer = NO;
@@ -1189,22 +1286,24 @@ static int dialWiFi(NSString *host) {
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)r shouldReceiveTouch:(UITouch *)touch {
-    return !_waitingForDisplay && !_panel.isOpen && ![touch.view isDescendantOfView:_panel] &&
+    return _regionSelection.hidden && !_waitingForDisplay && !_panel.isOpen && ![touch.view isDescendantOfView:_panel] &&
         ![touch.view isDescendantOfView:_keys] && ![touch.view isDescendantOfView:_wheel];
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)r {
-    CGPoint point = [r isKindOfClass:[IPSRemoteGestures class]] ?
-        [(IPSRemoteGestures *)r remotePoint] : [r locationInView:_video];
-    return !_waitingForDisplay && !_panel.isOpen && CGRectContainsPoint([self presentedVideoRect], point);
+    if (!_regionSelection.hidden || _waitingForDisplay || _panel.isOpen) return NO;
+    if ([r isKindOfClass:[IPSRemoteGestures class]]) {
+        IPSRemoteGestures *gesture = (IPSRemoteGestures *)r;
+        if (gesture.remoteAction <= IPSRemoteGestureShowDesktop) return YES;
+        return CGRectContainsPoint([self presentedVideoRect], gesture.remotePoint);
+    }
+    return CGRectContainsPoint([self presentedVideoRect], [r locationInView:_video]);
 }
 
 - (void)coordinates:(CGPoint)point into:(uint8_t *)out {
-    CGRect rect = [self presentedVideoRect];
-    CGFloat x = rect.size.width ? (point.x - rect.origin.x) / rect.size.width : 0;
-    CGFloat y = rect.size.height ? (point.y - rect.origin.y) / rect.size.height : 0;
-    put16(out, (uint16_t)(MAX(0, MIN(1, x)) * 65535));
-    put16(out + 2, (uint16_t)(MAX(0, MIN(1, y)) * 65535));
+    CGPoint source = IPSSourcePoint(point, [self presentedVideoRect], _picture.sourceRegion);
+    put16(out, (uint16_t)(source.x * 65535));
+    put16(out + 2, (uint16_t)(source.y * 65535));
 }
 
 - (void)mouse:(uint8_t)phase point:(CGPoint)point {
@@ -1269,26 +1368,82 @@ static int dialWiFi(NSString *host) {
 
 - (void)multifinger:(IPSRemoteGestures *)r {
     if (r.state == UIGestureRecognizerStateBegan) [self releaseTouch];
+    if (r.remoteAction == IPSRemoteGestureScroll) {
+        [self handleScrollGesture:r];
+        return;
+    }
     if (r.state == UIGestureRecognizerStateBegan || r.state == UIGestureRecognizerStateChanged) {
-        if (r.remoteAction == IPSRemoteGestureScroll) [self scrollBy:r.delta at:r.remotePoint];
         if (r.remoteAction == IPSRemoteGestureZoom) [self zoomBy:r.zoom at:r.remotePoint];
     }
     if (r.state != UIGestureRecognizerStateRecognized) return;
     if (r.remoteAction == IPSRemoteGestureRightClick) {
         [self rightClick:r.remotePoint];
-    } else if (_remoteControls && r.remoteAction <= IPSRemoteGestureShowDesktop) {
+    } else if (r.remoteAction <= IPSRemoteGestureShowDesktop) {
+        [self resetRegionZoom];
+        if (!_remoteControls) return;
         uint8_t bytes[5] = {(uint8_t)r.remoteAction};
         [self coordinates:r.remotePoint into:bytes + 1];
         [self enqueue:'g' data:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
     }
 }
 
-- (void)scrollBy:(CGPoint)delta at:(CGPoint)point {
-    uint8_t bytes[8];
-    put16(bytes, (int16_t)MAX(-200, MIN(200, delta.x)));
-    put16(bytes + 2, (int16_t)MAX(-200, MIN(200, delta.y)));
+- (void)handleScrollGesture:(IPSRemoteGestures *)gesture {
+    switch (gesture.state) {
+        case UIGestureRecognizerStateBegan:
+            [self finishScroll:IPSScrollCancelled];
+            _scrollActive = YES;
+            _phasedScroll = _supportsScrollPhases;
+            _scrollPoint = gesture.remotePoint;
+            _scrollRemainder = CGPointZero;
+            if (_phasedScroll) [self sendScrollX:0 y:0 at:_scrollPoint phase:IPSScrollBegan];
+            break;
+        case UIGestureRecognizerStateChanged: {
+            if (!_scrollActive || _waitingForDisplay) break;
+            CGPoint delta = gesture.delta;
+            CGFloat scale = _scrollSensitivity;
+            if (_scrollAcceleration && gesture.scrollInterval > 0) {
+                CGFloat speed = hypot(delta.x, delta.y) / gesture.scrollInterval;
+                // Linear below 160 points/s, smoothly reaching at most 2× at 800 points/s.
+                CGFloat ramp = MAX(0, MIN(1, (speed - 160) / 640));
+                scale *= 1 + ramp * ramp * (3 - 2 * ramp);
+            }
+            if (_wheel.regionZoomed) {
+                CGRect region = _picture.sourceRegion;
+                CGRect full = IPSFitVideoRegion(_picture.bounds, _picture.videoSize, IPSFullVideoRegion());
+                CGRect viewport = [_picture videoRect];
+                if (viewport.size.width > 0) scale *= full.size.width * region.size.width / viewport.size.width;
+            }
+            CGFloat x = MAX(-200, MIN(200, _scrollRemainder.x + delta.x * scale));
+            CGFloat y = MAX(-200, MIN(200, _scrollRemainder.y + delta.y * scale));
+            int16_t dx = (int16_t)x, dy = (int16_t)y;
+            _scrollRemainder = CGPointMake(x - dx, y - dy);
+            if (dx || dy) [self sendScrollX:dx y:dy at:_scrollPoint
+                                     phase:_phasedScroll ? IPSScrollChanged : IPSScrollUnphased];
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+            [self finishScroll:IPSScrollEnded];
+            break;
+        case UIGestureRecognizerStateCancelled:
+            [self finishScroll:IPSScrollCancelled];
+            break;
+        default:
+            break;
+    }
+}
+
+- (void)finishScroll:(IPSScrollPhase)phase {
+    if (_scrollActive && _phasedScroll) [self sendScrollX:0 y:0 at:_scrollPoint phase:phase];
+    _scrollActive = NO;
+}
+
+- (void)sendScrollX:(int16_t)x y:(int16_t)y at:(CGPoint)point phase:(IPSScrollPhase)phase {
+    uint8_t bytes[9];
+    put16(bytes, x);
+    put16(bytes + 2, y);
     [self coordinates:point into:bytes + 4];
-    [self enqueue:'W' data:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
+    bytes[8] = phase;
+    [self enqueue:'W' data:[NSData dataWithBytes:bytes length:phase == IPSScrollUnphased ? 8 : sizeof(bytes)]];
 }
 
 - (void)zoomBy:(CGFloat)delta at:(CGPoint)point {
@@ -1309,7 +1464,7 @@ static int dialWiFi(NSString *host) {
     [self mouse:1 point:q];
     [self mouse:2 point:q];
     [self rightClick:q];
-    [self scrollBy:CGPointMake(17, -31) at:q];
+    [self sendScrollX:17 y:-31 at:q phase:IPSScrollUnphased];
     [self zoomBy:15 at:q];
     NSLog(@"H264 USB sent touch integration probe");
 }
@@ -1322,7 +1477,29 @@ static int dialWiFi(NSString *host) {
 
 @implementation AppDelegate
 @synthesize window = _window;
+
+- (void)migrateLegacySettings {
+    NSString *domain = [[NSBundle mainBundle] bundleIdentifier];
+    if (![domain isEqualToString:@"com.aklyk.repadomac"]) return;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSDictionary *current = [defaults persistentDomainForName:domain];
+    NSString *marker = @"MigratedLegacySettings";
+    if ([[current objectForKey:marker] boolValue]) return;
+
+    NSDictionary *legacy = [defaults persistentDomainForName:@"com.george.ipadscreen.h264usb"];
+    NSMutableDictionary *settings = current ? [[current mutableCopy] autorelease] : [NSMutableDictionary dictionary];
+    NSArray *keys = @[@"DeviceID", @"PairedKey", @"PairedHost", @"ManualHost", @"PreferUSB", @"AutoShowKeys",
+                      ScrollSensitivityKey, ScrollAccelerationKey, @"BrightnessSyncOptions", @"BrightnessSyncMatch"];
+    for (NSString *key in keys) {
+        id value = [legacy objectForKey:key];
+        if (value && ![settings objectForKey:key]) [settings setObject:value forKey:key];
+    }
+    [settings setObject:@YES forKey:marker];
+    [defaults setPersistentDomain:settings forName:domain];
+}
+
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
+    [self migrateLegacySettings];
     app.idleTimerDisabled = YES;
     [app setStatusBarHidden:YES];
     self.window = [[[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]] autorelease];

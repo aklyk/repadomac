@@ -84,8 +84,9 @@ static const CGFloat WheelInnerRadius = 51.0;
 static const CGFloat WheelOuterRadius = 149.0;
 static const CGFloat EdgeWidth = 20.0;
 
-static CGPoint wheelPoint(CGPoint center, CGFloat distance, CGFloat angle) {
-    return CGPointMake(center.x - distance * cos(angle), center.y + distance * sin(angle));
+static CGPoint wheelPoint(CGPoint center, CGFloat distance, CGFloat angle, BOOL leftEdge) {
+    CGFloat x = distance * cos(angle);
+    return CGPointMake(center.x + (leftEdge ? x : -x), center.y + distance * sin(angle));
 }
 
 static void line(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y2) {
@@ -93,14 +94,15 @@ static void line(CGContextRef ctx, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y
     CGContextAddLineToPoint(ctx, x2, y2);
 }
 
-static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconnected, BOOL showingMacBook) {
+static void icon(CGContextRef ctx, CGPoint point, IPSRemoteMenuAction action,
+                 BOOL disconnected, BOOL showingMacBook, BOOL regionZoomed) {
     CGContextSaveGState(ctx);
     CGContextTranslateCTM(ctx, point.x, point.y);
     CGContextSetLineWidth(ctx, 2);
     CGContextSetLineJoin(ctx, kCGLineJoinRound);
     CGContextSetLineCap(ctx, kCGLineCapRound);
     CGContextSetStrokeColorWithColor(ctx, [UIColor whiteColor].CGColor);
-    switch (index) {
+    switch (action) {
         case IPSRemoteMenuKeyboard: {
             CGContextAddRect(ctx, CGRectMake(-13, -8, 26, 16));
             for (int row = 0; row < 2; row++)
@@ -149,6 +151,12 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
                 line(ctx, 16, 9, 12, 5);
             }
             break;
+        case IPSRemoteMenuRegionZoom:
+            CGContextAddEllipseInRect(ctx, CGRectMake(-12, -12, 18, 18));
+            line(ctx, 4, 4, 11, 11);
+            line(ctx, -7, -3, 1, -3);
+            if (!regionZoomed) line(ctx, -3, -7, -3, 1);
+            break;
     }
     CGContextStrokePath(ctx);
     CGContextRestoreGState(ctx);
@@ -160,6 +168,8 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
 @property (nonatomic) BOOL disconnected;
 @property (nonatomic) BOOL offersDisplaySwitch;
 @property (nonatomic) BOOL showingMacBook;
+@property (nonatomic) BOOL regionZoomed;
+@property (nonatomic) BOOL leftEdge;
 - (NSUInteger)actionCount;
 - (IPSRemoteMenuAction)actionAtIndex:(NSUInteger)index;
 @end
@@ -167,11 +177,12 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
 @implementation IPSWheelDrawing
 @synthesize anchor = _anchor, selection = _selection, disconnected = _disconnected;
 @synthesize offersDisplaySwitch = _offersDisplaySwitch, showingMacBook = _showingMacBook;
-- (NSUInteger)actionCount { return self.offersDisplaySwitch ? 5 : 4; }
+@synthesize regionZoomed = _regionZoomed, leftEdge = _leftEdge;
+- (NSUInteger)actionCount { return self.offersDisplaySwitch ? 6 : 5; }
 
 - (IPSRemoteMenuAction)actionAtIndex:(NSUInteger)index {
     const IPSRemoteMenuAction actions[] = {IPSRemoteMenuKeyboard, IPSRemoteMenuKeys, IPSRemoteMenuDisplay,
-                                           IPSRemoteMenuSettings, IPSRemoteMenuDisconnect};
+                                           IPSRemoteMenuRegionZoom, IPSRemoteMenuSettings, IPSRemoteMenuDisconnect};
     return actions[!self.offersDisplaySwitch && index >= 2 ? index + 1 : index];
 }
 
@@ -181,19 +192,21 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
     for (NSUInteger i = 0; i < self.actionCount; i++) {
         CGFloat start = -M_PI_2 + i * step + 0.014;
         CGFloat end = -M_PI_2 + (i + 1) * step - 0.014;
-        CGPoint outside = wheelPoint(_anchor, WheelOuterRadius, start);
+        CGFloat arcStart = _leftEdge ? start : M_PI - start;
+        CGFloat arcEnd = _leftEdge ? end : M_PI - end;
+        CGPoint outside = wheelPoint(_anchor, WheelOuterRadius, start, _leftEdge);
         CGContextMoveToPoint(ctx, outside.x, outside.y);
-        CGContextAddArc(ctx, _anchor.x, _anchor.y, WheelOuterRadius, M_PI - start, M_PI - end, 1);
-        CGPoint inside = wheelPoint(_anchor, WheelInnerRadius, end);
+        CGContextAddArc(ctx, _anchor.x, _anchor.y, WheelOuterRadius, arcStart, arcEnd, !_leftEdge);
+        CGPoint inside = wheelPoint(_anchor, WheelInnerRadius, end, _leftEdge);
         CGContextAddLineToPoint(ctx, inside.x, inside.y);
-        CGContextAddArc(ctx, _anchor.x, _anchor.y, WheelInnerRadius, M_PI - end, M_PI - start, 0);
+        CGContextAddArc(ctx, _anchor.x, _anchor.y, WheelInnerRadius, arcEnd, arcStart, _leftEdge);
         CGContextClosePath(ctx);
         UIColor *fill = i == (NSUInteger)_selection ? [UIColor colorWithRed:0.15 green:0.42 blue:0.78 alpha:0.98] :
             [UIColor colorWithWhite:0.1 alpha:0.92];
         CGContextSetFillColorWithColor(ctx, fill.CGColor);
         CGContextFillPath(ctx);
         IPSRemoteMenuAction action = [self actionAtIndex:i];
-        CGPoint point = wheelPoint(_anchor, WheelRadius, (start + end) / 2);
+        CGPoint point = wheelPoint(_anchor, WheelRadius, (start + end) / 2, _leftEdge);
         if (action == IPSRemoteMenuDisplay) {
             NSString *title = _showingMacBook ? @"Virtual" : @"MacBook";
             UIFont *font = [UIFont boldSystemFontOfSize:10];
@@ -202,7 +215,7 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
             [title drawAtPoint:position withFont:font];
             point.y -= 5;
         }
-        icon(ctx, point, action, _disconnected, _showingMacBook);
+        icon(ctx, point, action, _disconnected, _showingMacBook, _regionZoomed);
     }
     CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0.1 alpha:0.9].CGColor);
     CGContextFillEllipseInRect(ctx, CGRectMake(_anchor.x - 23, _anchor.y - 23, 46, 46));
@@ -214,12 +227,21 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
     UITouch *_touch;
     CGPoint _start;
     CGPoint _anchor;
-    BOOL _open;
+    BOOL _open, _leftEdge;
+    BOOL _regionZoomed;
 }
 @synthesize delegate = _delegate;
 @synthesize disconnected = _disconnected;
 @synthesize offersDisplaySwitch = _offersDisplaySwitch, showingMacBook = _showingMacBook;
 @synthesize keyboardTop = _keyboardTop;
+
+- (BOOL)regionZoomed { return _regionZoomed; }
+
+- (void)setRegionZoomed:(BOOL)zoomed {
+    _regionZoomed = zoomed;
+    _wheel.regionZoomed = zoomed;
+    if (_open) [_wheel setNeedsDisplay];
+}
 
 - (id)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
@@ -236,26 +258,30 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
 
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     // Keep clear of the iPad's top-edge system gesture.
-    return CGRectContainsPoint(CGRectMake(self.bounds.size.width - EdgeWidth, 22, EdgeWidth,
-                                           self.bounds.size.height - 22), point);
+    if (point.y < 22 || !CGRectContainsPoint(self.bounds, point)) return NO;
+    return point.x < EdgeWidth || point.x >= self.bounds.size.width - EdgeWidth;
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     if (_touch || touches.count != 1) { [self closeWheel]; _touch = nil; return; }
     _touch = [touches anyObject];
     _start = [_touch locationInView:self];
+    _leftEdge = _start.x < EdgeWidth;
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
     if (!_touch || ![touches containsObject:_touch]) return;
     CGPoint point = [_touch locationInView:self];
-    if (!_open && _start.x - point.x > 14) {
+    CGFloat travel = _leftEdge ? point.x - _start.x : _start.x - point.x;
+    if (!_open && travel > 14) {
         CGFloat halfHeight = WheelOuterRadius + 5;
         CGFloat bottom = self.keyboardTop > 0 ? self.keyboardTop : self.bounds.size.height;
         CGFloat y = MAX(halfHeight, MIN(bottom - halfHeight, _start.y));
-        _anchor = CGPointMake(self.bounds.size.width - 4, y);
-        _wheel.frame = CGRectMake(_anchor.x - halfHeight, y - halfHeight, halfHeight + 4, 2 * halfHeight);
-        _wheel.anchor = CGPointMake(halfHeight, halfHeight);
+        _anchor = CGPointMake(_leftEdge ? 4 : self.bounds.size.width - 4, y);
+        _wheel.frame = CGRectMake(_leftEdge ? 0 : _anchor.x - halfHeight, y - halfHeight,
+                                  halfHeight + 4, 2 * halfHeight);
+        _wheel.anchor = CGPointMake(_leftEdge ? 4 : halfHeight, halfHeight);
+        _wheel.leftEdge = _leftEdge;
         _wheel.disconnected = self.disconnected;
         _wheel.offersDisplaySwitch = self.offersDisplaySwitch;
         _wheel.showingMacBook = self.showingMacBook;
@@ -275,7 +301,8 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
 }
 
 - (NSInteger)selectionAt:(CGPoint)point {
-    CGFloat dx = _anchor.x - point.x, dy = point.y - _anchor.y;
+    CGFloat dx = _leftEdge ? point.x - _anchor.x : _anchor.x - point.x;
+    CGFloat dy = point.y - _anchor.y;
     if (dx < 20 || hypot(dx, dy) < WheelInnerRadius) return -1;
     NSInteger count = (NSInteger)_wheel.actionCount;
     return MIN(count - 1, MAX(0, (NSInteger)floor((atan2(dy, dx) + M_PI_2) * count / M_PI)));
@@ -299,5 +326,79 @@ static void icon(CGContextRef ctx, CGPoint point, NSUInteger index, BOOL disconn
     _open = NO;
     [UIView animateWithDuration:0.10 delay:0 options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{ _wheel.alpha = 0; } completion:nil];
+}
+@end
+
+@implementation IPSRegionSelection {
+    CGRect _limit, _selection;
+    UITouch *_touch;
+    CGPoint _start;
+}
+@synthesize delegate = _delegate;
+
+- (id)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.backgroundColor = [UIColor clearColor];
+    self.opaque = NO;
+    self.hidden = YES;
+    self.multipleTouchEnabled = YES;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    return self;
+}
+
+- (void)beginWithinRect:(CGRect)rect {
+    if (CGRectIsEmpty(rect)) return;
+    _limit = rect;
+    _selection = CGRectNull;
+    _touch = nil;
+    self.hidden = NO;
+    [self setNeedsDisplay];
+}
+
+- (void)cancel {
+    _touch = nil;
+    self.hidden = YES;
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef context = UIGraphicsGetCurrentContext();
+    CGContextSetFillColorWithColor(context, [UIColor colorWithWhite:0 alpha:0.28].CGColor);
+    CGContextAddRect(context, self.bounds);
+    if (!CGRectIsEmpty(_selection)) CGContextAddRect(context, _selection);
+    CGContextEOFillPath(context);
+    if (CGRectIsEmpty(_selection)) return;
+    CGContextSetStrokeColorWithColor(context, [UIColor whiteColor].CGColor);
+    CGContextStrokeRectWithWidth(context, _selection, 2);
+}
+
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (_touch || touches.count != 1) { [self cancel]; return; }
+    _touch = [touches anyObject];
+    _start = [_touch locationInView:self];
+    if (!CGRectContainsPoint(_limit, _start)) [self cancel];
+}
+
+- (CGRect)selectionToPoint:(CGPoint)point {
+    CGRect box = CGRectMake(MIN(_start.x, point.x), MIN(_start.y, point.y),
+                            fabs(point.x - _start.x), fabs(point.y - _start.y));
+    return CGRectIntersection(box, _limit);
+}
+
+- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (!_touch || ![touches containsObject:_touch]) return;
+    _selection = [self selectionToPoint:[_touch locationInView:self]];
+    [self setNeedsDisplay];
+}
+
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (!_touch || ![touches containsObject:_touch]) return;
+    CGRect selection = [self selectionToPoint:[_touch locationInView:self]];
+    [self cancel];
+    if (!CGRectIsNull(selection) && selection.size.width >= 24 && selection.size.height >= 24)
+        [_delegate remoteRegionSelected:selection];
+}
+
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    [self cancel];
 }
 @end

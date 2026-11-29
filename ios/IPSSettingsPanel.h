@@ -8,6 +8,8 @@ enum {
     IPSBrightnessEnabled = 4
 };
 
+enum { IPSScrollSensitivityMin = 5, IPSScrollSensitivityDefault = 40, IPSScrollSensitivityMax = 100 };
+
 @protocol IPSSettingsPanelDelegate <NSObject>
 - (void)settingsPanelDidChangeHost:(NSString *)host;
 - (void)settingsPanelDidRequestReconnect;
@@ -20,6 +22,7 @@ enum {
 - (void)settingsPanelDidChangeBrightnessOptions:(NSUInteger)options;
 - (void)settingsPanelDidRequestBrightnessMatch;
 - (void)settingsPanelDidRequestBrightnessReset;
+- (void)settingsPanelDidChangeScrollSensitivity:(CGFloat)percent acceleration:(BOOL)enabled;
 @end
 
 /// Settings panel that slides in from the right edge of the screen.
@@ -47,6 +50,7 @@ enum {
 - (void)setSystemAudio:(BOOL)enabled available:(BOOL)available;
 - (void)setBrightnessOptions:(NSUInteger)options detail:(NSString *)detail
                      canMatch:(BOOL)canMatch canReset:(BOOL)canReset;
+- (void)setScrollSensitivity:(CGFloat)percent acceleration:(BOOL)enabled;
 
 /// Shows the address Bonjour found as the hint in the empty address field.
 - (void)setDiscoveredHost:(NSString *)host name:(NSString *)name;

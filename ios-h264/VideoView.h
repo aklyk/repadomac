@@ -3,6 +3,7 @@
 
 @interface VideoView : GLKView
 @property (nonatomic, readonly) CGSize videoSize;
+@property (nonatomic) CGRect sourceRegion;
 - (BOOL)displayVideo:(CVPixelBufferRef)buffer;
 - (CGRect)videoRect;
 @end

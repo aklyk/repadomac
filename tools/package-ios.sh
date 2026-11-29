@@ -17,13 +17,15 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p build/release "$stage/package/Applications" "$stage/control"
 ditto "$app" "$stage/package/Applications/RePadoMac.app"
 cat > "$stage/control/control" <<CONTROL
-Package: com.george.ipadscreen.h264usb
+Package: com.aklyk.repadomac
 Name: RePadoMac
 Version: $version
 Architecture: iphoneos-arm
 Section: Utilities
 Maintainer: RePadoMac contributors
 Depends: firmware (>= 6.0)
+Conflicts: com.george.ipadscreen.h264usb
+Replaces: com.george.ipadscreen.h264usb
 Description: Extended Mac display over USB and paired Wi-Fi for iOS 6.
 CONTROL
 printf '%s\n' '2.0' > "$stage/debian-binary"

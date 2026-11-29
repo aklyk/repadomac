@@ -13,13 +13,14 @@ static NSTimeInterval touchTimestamp(NSSet *touches) {
     CGPoint _firstLocations[4];
     NSUInteger _count;
     NSUInteger _remaining;
-    NSTimeInterval _countReached;
+    NSTimeInterval _countReached, _lastScrollTime;
     CGPoint _startPoint, _lastPoint;
     CGFloat _startSpread, _lastSpread;
     BOOL _hadLift, _moved;
 }
 
 @synthesize remoteAction = _remoteAction, remotePoint = _remotePoint, delta = _delta, zoom = _zoom;
+@synthesize scrollInterval = _scrollInterval;
 
 - (void)reset {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(failSingle) object:nil];
@@ -28,6 +29,7 @@ static NSTimeInterval touchTimestamp(NSSet *touches) {
     _hadLift = _moved = NO;
     _remoteAction = IPSRemoteGestureNone;
     _delta = CGPointZero;
+    _lastScrollTime = _scrollInterval = 0;
     _zoom = 0;
     [super reset];
 }
@@ -86,7 +88,8 @@ static NSTimeInterval touchTimestamp(NSSet *touches) {
     [self measurePoint:&point spread:&spread];
     CGFloat travel = hypot(point.x - _startPoint.x, point.y - _startPoint.y);
     if (_count == 1 && travel >= SingleFingerTravel) { [self failSingle]; return; }
-    if (_count != 2 || touchTimestamp(touches) - _countReached < FingerJoinDelay) return;
+    NSTimeInterval timestamp = touchTimestamp(touches);
+    if (_count != 2 || timestamp - _countReached < FingerJoinDelay) return;
     UIGestureRecognizerState next = UIGestureRecognizerStateChanged;
     if (self.state == UIGestureRecognizerStatePossible) {
         CGFloat separation = fabs(spread - _startSpread);
@@ -101,8 +104,11 @@ static NSTimeInterval touchTimestamp(NSSet *touches) {
     }
     _remotePoint = point;
     if (_remoteAction == IPSRemoteGestureScroll) {
-        _delta = CGPointMake(point.x - _lastPoint.x, point.y - _lastPoint.y);
-        if (hypot(_delta.x, _delta.y) < 1 && next != UIGestureRecognizerStateBegan) return;
+        // The movement used to recognize the gesture does not scroll the content.
+        BOOL began = next == UIGestureRecognizerStateBegan;
+        _delta = began ? CGPointZero : CGPointMake(point.x - _lastPoint.x, point.y - _lastPoint.y);
+        _scrollInterval = began ? 0 : timestamp - _lastScrollTime;
+        _lastScrollTime = timestamp;
     } else if (_remoteAction == IPSRemoteGestureZoom) {
         _zoom = _lastSpread > 0 ? (spread / _lastSpread - 1) * 120 : 0;
         if (fabs(_zoom) < 2 && next != UIGestureRecognizerStateBegan) return;
@@ -113,6 +119,14 @@ static NSTimeInterval touchTimestamp(NSSet *touches) {
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (!_count) return;
+    if (_remoteAction == IPSRemoteGestureScroll) {
+        if (!_hadLift) {
+            _hadLift = YES;
+            self.state = UIGestureRecognizerStateEnded;
+        }
+        return;
+    }
     if (!_hadLift && self.state == UIGestureRecognizerStatePossible) {
         CGPoint point;
         CGFloat spread;

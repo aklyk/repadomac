@@ -18,5 +18,6 @@ typedef NS_ENUM(NSUInteger, IPSRemoteGestureAction) {
 @property (nonatomic, readonly) IPSRemoteGestureAction remoteAction;
 @property (nonatomic, readonly) CGPoint remotePoint;
 @property (nonatomic, readonly) CGPoint delta;
+@property (nonatomic, readonly) NSTimeInterval scrollInterval;
 @property (nonatomic, readonly) CGFloat zoom;
 @end

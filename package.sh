@@ -81,7 +81,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key>
     <string>RePadoMac</string>
     <key>CFBundleIdentifier</key>
-    <string>com.george.ipadscreen.h264mac</string>
+    <string>com.aklyk.repadomac</string>
     <key>CFBundleVersion</key>
     <string>$VERSION</string>
     <key>CFBundleShortVersionString</key>
