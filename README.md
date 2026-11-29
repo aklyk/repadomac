@@ -94,14 +94,6 @@ jailbroken iPad with your package manager or `dpkg -i` over SSH. If the icon
 needs refreshing, run `su mobile -c /usr/bin/uicache` on the iPad. Open
 **RePadoMac** on its Home Screen.
 
-### Upgrading from the previous app identifier
-
-The Mac app, iPad app and iPad package use `com.aklyk.repadomac`. The apps
-import settings and Wi-Fi pairing on first launch. macOS may ask you to
-grant Screen Recording and Accessibility again. The iPad package replaces
-the old package. If two icons appear after refreshing the Home Screen,
-restart SpringBoard once to clear the old entry.
-
 ## First connection
 
 1. In BetterDisplay, connect a **1024×768, 60 Hz** virtual display and set it to
