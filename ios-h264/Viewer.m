@@ -193,6 +193,7 @@ static int dialWiFi(NSString *host) {
     BOOL _preferredUSB, _currentUSB, _modeRequested, _suspended;
     BOOL _remoteControls, _clipboardEnabled, _extendedControls;
     BOOL _waitingForDisplay, _supportsSharpZoom;
+    BOOL _hasShownVideo;
     StreamAudio *_audio;
     IPSBrightnessSync *_brightness;
     BOOL _systemAudioEnabled;
@@ -246,9 +247,12 @@ static int dialWiFi(NSString *host) {
 
     _label = [[[UILabel alloc] initWithFrame:CGRectMake(20, 25, 550, 50)] autorelease];
     _label.text = @"Waiting for RePadoMac on the Mac";
-    _label.backgroundColor = [UIColor clearColor];
+    _label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
     _label.textColor = [UIColor whiteColor];
     _label.font = [UIFont systemFontOfSize:17];
+    _label.textAlignment = NSTextAlignmentCenter;
+    _label.layer.cornerRadius = 8;
+    _label.clipsToBounds = YES;
     [_video addSubview:_label];
 
     UITapGestureRecognizer *tap = [[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap:)] autorelease];
@@ -515,6 +519,10 @@ static int dialWiFi(NSString *host) {
     NSLog(@"H.264 connected over %@", usb ? @"USB" : @"Wi-Fi");
     dispatch_async(dispatch_get_main_queue(), ^{
         if (![self hasEpoch:epoch]) return;
+        if (_hasShownVideo) {
+            _label.text = @"Waiting for the Mac stream to resume…";
+            _label.hidden = NO;
+        }
         _focusRequest++;
         _remoteControls = NO;
         _clipboardEnabled = NO;
@@ -539,6 +547,7 @@ static int dialWiFi(NSString *host) {
         BOOL waiting = _socket < 0;
         [_socketLock unlock];
         if (waiting) {
+            if (_hasShownVideo) _label.text = @"Waiting for the Mac stream to resume…";
             _label.hidden = NO;
             _remoteControls = NO;
             _clipboardEnabled = NO;
@@ -834,6 +843,7 @@ static int dialWiFi(NSString *host) {
         if (drawn) {
             _shown++;
             _drawTotal += CFAbsoluteTimeGetCurrent() - now;
+            _hasShownVideo = YES;
             _label.hidden = YES;
             if (presentation) [self displayedSource:presentation epoch:presentationEpoch];
 #if IPS_H264_TOUCH_PROBE
@@ -869,7 +879,8 @@ static int dialWiFi(NSString *host) {
     [_panel updateConnection:status drawFPS:_shown / elapsed netFPS:rx / elapsed decodeMS:ms
                         mbps:mbps dropped:drop frameSize:_picture.videoSize];
     if (_label.hidden == NO)
-        _label.text = suspended ? @"Disconnected · Swipe from the right edge to reconnect" :
+        _label.text = suspended ? @"Disconnected · Swipe inward from either edge to reconnect" :
+            _hasShownVideo ? @"Waiting for the Mac stream to resume…" :
             [status isEqualToString:@"Pair over USB"] ?
             @"Start RePadoMac and connect USB to pair" : @"Waiting for RePadoMac on the Mac";
     _shown = _refreshes = 0;
@@ -1207,7 +1218,7 @@ static int dialWiFi(NSString *host) {
             [_socketLock unlock];
             _wheel.disconnected = YES;
             _label.hidden = NO;
-            _label.text = @"Disconnected · Swipe from the right edge to reconnect";
+            _label.text = @"Disconnected · Swipe inward from either edge to reconnect";
             break;
     }
 }
@@ -1324,7 +1335,7 @@ static int dialWiFi(NSString *host) {
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)r {
-    if (!_regionSelection.hidden || _waitingForDisplay || _panel.isOpen) return NO;
+    if (!_label.hidden || !_regionSelection.hidden || _waitingForDisplay || _panel.isOpen) return NO;
     if ([r isKindOfClass:[IPSRemoteGestures class]]) {
         IPSRemoteGestures *gesture = (IPSRemoteGestures *)r;
         if (gesture.remoteAction <= IPSRemoteGestureShowDesktop) return YES;

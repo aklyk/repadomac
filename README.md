@@ -107,6 +107,11 @@ needs refreshing, run `su mobile -c /usr/bin/uicache` on the iPad. Open
 Select **Wi-Fi** to stay wireless while the cable is connected. If Bonjour
 doesn't find the Mac, enter its IP address in the iPad settings.
 
+After the Mac sleeps or locks, the iPad shows a waiting message. Streaming
+resumes automatically when the Mac is awake and unlocked and the selected
+display is available. If BetterDisplay is still starting, RePadoMac waits
+for the same display to return.
+
 ## Controls
 
 Swipe inward from the left or right edge, slide to a menu sector, and release.

@@ -127,7 +127,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     var onDisplayRequest: ((RemoteDisplaySource) -> Void)?
     var onStats: ((Double, Double, Double) -> Void)?
     var onError: ((String) -> Void)?
-    var onCaptureStopped: ((String) -> Void)?
+    var onCaptureStopped: ((Error) -> Void)?
 
     @MainActor
     init(display: SCDisplay, virtualDisplayID: CGDirectDisplayID?, scale: Double, fps: Int, wifiFPS: Int,
@@ -152,6 +152,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     func start() async throws {
         let bitrate = Settings.shared.usbBitrateKbps * 1_000
         let (capture, size, fps) = try queue.sync {
+            guard !stopped else { throw CancellationError() }
             encoder = try makeEncoder(for: source, fps: targetFPS, bitrate: bitrate, wifi: false)
             appliedBitrate = bitrate
             let capture = makeCapture(for: source, fps: captureFPS)
@@ -162,16 +163,19 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         do {
             try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await capture.startCapture()
-            try queue.sync { try transport.start() }
+            try queue.sync {
+                guard !stopped else { throw CancellationError() }
+                try transport.start()
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now() + 1, repeating: .seconds(1))
+                timer.setEventHandler { [weak self] in self?.tick() }
+                watchdog = timer
+                timer.resume()
+            }
         } catch {
             await stop()
             throw error
         }
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 1, repeating: .seconds(1))
-        timer.setEventHandler { [weak self] in self?.tick() }
-        watchdog = timer
-        timer.resume()
         Log.info("H.264 capture \(Int(size.width))×\(Int(size.height)) @ \(fps) fps")
     }
 
@@ -613,8 +617,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             if stream === self.pendingCapture?.stream {
                 self.pendingCapture?.error = error
             } else if stream === self.capture {
-                Log.error("H.264 capture stopped: \(error.localizedDescription)")
-                self.onCaptureStopped?(error.localizedDescription)
+                let cause = error as NSError
+                Log.error("H.264 capture stopped [\(cause.domain) \(cause.code)]: \(error.localizedDescription)")
+                self.onCaptureStopped?(error)
             }
         }
     }
@@ -961,6 +966,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func tick() {
         guard !stopped else { return }
+        if !changingDisplay, CGDisplayIsActive(source.display.displayID) == 0 {
+            onCaptureStopped?(H264HostError("Selected display became unavailable"))
+            return
+        }
         publishDisplayState()
         heartbeats += 1
         transport.tick(sendHeartbeat: heartbeats.isMultiple(of: 2))

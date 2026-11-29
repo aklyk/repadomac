@@ -18,8 +18,32 @@ final class Engine {
     private var iproxy: Process?
     private var healthTimer: Timer?
 
-    private var currentDisplay: SCDisplay?
+    private struct SelectedDisplay {
+        let id: CGDirectDisplayID
+        let uuid: CFUUID?
+
+        init(_ id: CGDirectDisplayID) {
+            self.id = id
+            uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue()
+        }
+
+        func matches(_ id: CGDirectDisplayID) -> Bool {
+            guard let uuid else { return id == self.id }
+            guard let other = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return false }
+            return CFEqual(uuid, other)
+        }
+    }
+
+    private var selectedDisplay: SelectedDisplay?
     private var displays: [SCDisplay] = []
+    private var wantsStreaming = false
+    private var needsRebuild = false
+    private var sleeping = false
+    private var screenLocked = false
+    private var sessionInactive = false
+    private var recoveryTask: Task<Void, Never>?
+    private var observingSession = false
+    private var captureSuspended: Bool { sleeping || screenLocked || sessionInactive }
 
     /// Receives status for the UI. Stays nil in headless mode.
     weak var state: AppState?
@@ -36,8 +60,8 @@ final class Engine {
 
     // MARK: - Displays
 
-    func loadDisplays() async throws {
-        displays = try await ScreenCaptureEngine.availableDisplays()
+    private func loadDisplays() async throws {
+        displays = try await ScreenCaptureEngine.availableDisplays().filter { CGDisplayIsActive($0.displayID) != 0 }
         state?.availableDisplays = displays.map { d in
             AppState.DisplayInfo(
                 id: d.displayID,
@@ -47,13 +71,6 @@ final class Engine {
                 isVirtual: isVirtualDisplay(d))
         }
 
-        // Is the saved selection still valid?
-        let saved = isRunning ? currentDisplay?.displayID ?? Settings.shared.displayID : Settings.shared.displayID
-        if saved != 0, displays.contains(where: { $0.displayID == saved }) {
-            state?.selectedDisplayID = saved
-        } else if let auto = pickDefaultDisplay() {
-            state?.selectedDisplayID = auto.displayID
-        }
     }
 
     /// Only ever picks a virtual display on its own. Falling back to the
@@ -64,26 +81,72 @@ final class Engine {
         displays.first(where: { isVirtualDisplay($0) })
     }
 
+    private func displayForCapture() throws -> SCDisplay {
+        let saved = Settings.shared.displayID
+        let display: SCDisplay?
+        if let selectedDisplay, saved == 0 || saved == selectedDisplay.id {
+            display = displays.first { selectedDisplay.matches($0.displayID) }
+        } else if saved != 0 {
+            display = displays.first { $0.displayID == saved }
+        } else {
+            display = pickDefaultDisplay()
+        }
+        guard let display else {
+            throw saved != 0 || selectedDisplay != nil ? EngineError.selectedDisplayUnavailable : EngineError.noDisplay
+        }
+        return display
+    }
+
+    private func rememberDisplay(_ display: SCDisplay, persist: Bool = false) {
+        selectedDisplay = SelectedDisplay(display.displayID)
+        if persist || Settings.shared.displayID != 0 {
+            Settings.shared.displayID = display.displayID
+        }
+        state?.selectedDisplayID = display.displayID
+    }
+
     // MARK: - Start / stop
 
     func start() async throws {
-        guard !isRunning, !transitioning else { return }
+        guard !wantsStreaming, !transitioning else { return }
+        observeSleepWake()
+        wantsStreaming = true
+        state?.isRunning = true
+        if captureSuspended {
+            showWaitingStatus()
+            return
+        }
+        do {
+            try await startCapture()
+        } catch {
+            if !wantsStreaming || needsRebuild || captureSuspended { return }
+            if error is EngineError || isMissingCaptureSource(error) {
+                showWaitingStatus(error.localizedDescription)
+                scheduleRecovery()
+            } else {
+                wantsStreaming = false
+                state?.isRunning = false
+                throw error
+            }
+        }
+    }
+
+    private func checkCaptureMayStart() throws {
+        guard wantsStreaming, !captureSuspended, !needsRebuild else { throw CancellationError() }
+    }
+
+    private func startCapture() async throws {
         transitioning = true
         defer { transitioning = false }
 
+        try checkCaptureMayStart()
+        // ScreenCaptureKit objects from before sleep or a layout change can
+        // remain in memory even when their capture source has disappeared.
+        try await loadDisplays()
+        try checkCaptureMayStart()
+        let display = try displayForCapture()
+        rememberDisplay(display)
         let settings = Settings.shared
-
-        let display: SCDisplay
-        if settings.displayID != 0,
-           let found = displays.first(where: { $0.displayID == settings.displayID }) {
-            display = found
-        } else if let auto = pickDefaultDisplay() {
-            display = auto
-        } else {
-            throw EngineError.noDisplay
-        }
-        currentDisplay = display
-        state?.selectedDisplayID = display.displayID
 
         // With no explicit scale, bring a HiDPI display down to its logical size.
         var scale = settings.scale
@@ -117,6 +180,12 @@ final class Engine {
             // would needlessly push the live quality down.
             if !frame.isRefinement { capture.reportBacklog(server.maxPendingWrites) }
         }
+        capture.onStopped = { [weak self, weak capture] error in
+            Task { @MainActor in
+                guard let self, let capture, self.capture === capture else { return }
+                await self.captureStopped(error)
+            }
+        }
 
         server.onClientCountChanged = { [weak self] count in
             Task { @MainActor in
@@ -133,13 +202,21 @@ final class Engine {
         }
 
         try server.start()
-        try await capture.start(display: display, targetFPS: settings.fps, scale: scale)
+        self.server = server
+        self.capture = capture
+        do {
+            try await capture.start(display: display, targetFPS: settings.fps, scale: scale)
+            try checkCaptureMayStart()
+        } catch {
+            server.stop()
+            self.server = nil
+            self.capture = nil
+            await capture.stop()
+            throw error
+        }
 
         capture.setQuality(settings.autoQuality ? nil : settings.quality,
                            auto: settings.autoQuality)
-
-        self.server = server
-        self.capture = capture
 
         let cursor = CursorStream(
             displayID: display.displayID, frameWidth: width,
@@ -213,14 +290,20 @@ final class Engine {
                 self.state?.statusText = message
             }
         }
-        host.onCaptureStopped = { [weak self, weak host] message in
+        host.onCaptureStopped = { [weak self, weak host] error in
             Task { @MainActor in
                 guard let self, let host, self.h264 === host else { return }
-                await self.stop()
-                self.state?.statusText = message
+                await self.captureStopped(error)
             }
         }
-        do { try await host.start() } catch { h264 = nil; throw error }
+        do {
+            try await host.start()
+            try checkCaptureMayStart()
+        } catch {
+            h264 = nil
+            await host.stop()
+            throw error
+        }
         state?.frameSize = host.frameSize
         state?.connection = settings.useUSB ? .usb : .wifi
         state?.h264Paired = settings.hasH264Pairing
@@ -231,10 +314,12 @@ final class Engine {
 
     private func switchRemoteDisplay(to target: RemoteDisplaySource, host: H264Host,
                                      preferredVirtual: CGDirectDisplayID?) async {
-        guard h264 === host, isRunning, !transitioning else {
+        guard h264 === host, isRunning, !transitioning, !captureSuspended, !needsRebuild else {
             host.rejectDisplaySwitch()
             return
         }
+        transitioning = true
+        defer { transitioning = false }
         do {
             let available = try await ScreenCaptureEngine.availableDisplays().filter {
                 CGDisplayIsActive($0.displayID) != 0
@@ -242,15 +327,15 @@ final class Engine {
             let virtual = available.first { $0.displayID == preferredVirtual && isVirtualDisplay($0) }
                 ?? available.first(where: isVirtualDisplay)
             let builtIn = available.first { CGDisplayIsBuiltin($0.displayID) != 0 }
-            guard let display = target == .builtIn ? builtIn : virtual, h264 === host else {
+            guard let display = target == .builtIn ? builtIn : virtual, h264 === host,
+                  !captureSuspended, !needsRebuild else {
                 host.rejectDisplaySwitch()
                 return
             }
             let scale = target == .builtIn ? 1 : Settings.shared.scale
             let size = try await host.switchDisplay(display, scale: scale, virtualDisplayID: virtual?.displayID)
-            guard h264 === host else { return }
-            currentDisplay = display
-            state?.selectedDisplayID = display.displayID
+            guard h264 === host, !captureSuspended, !needsRebuild else { return }
+            rememberDisplay(display, persist: true)
             state?.frameSize = size
             state?.statusText = ""
         } catch {
@@ -260,6 +345,8 @@ final class Engine {
     }
 
     func stopBeforeQuit() {
+        wantsStreaming = false
+        recoveryTask?.cancel()
         h264?.stopTransport()
         if let iproxy, iproxy.isRunning { iproxy.terminate() }
         server?.stop()
@@ -283,7 +370,20 @@ final class Engine {
     }
 
     func stop() async {
-        guard isRunning, !transitioning else { return }
+        wantsStreaming = false
+        needsRebuild = false
+        let recovery = recoveryTask
+        recovery?.cancel()
+        interruptTransport()
+        await recovery?.value
+        while transitioning { try? await Task.sleep(for: .milliseconds(50)) }
+        await stopCapture()
+        state?.statusText = ""
+        state?.isRunning = false
+    }
+
+    private func stopCapture() async {
+        guard isRunning || h264 != nil || capture != nil else { return }
         transitioning = true
         isRunning = false
         defer { transitioning = false }
@@ -297,18 +397,19 @@ final class Engine {
 
         cursorStream?.stop()
         cursorStream = nil
-        await capture?.stop()
+        let oldCapture = capture
+        capture = nil
+        await oldCapture?.stop()
         server?.stop()
-        iproxy?.terminate()
+        if let iproxy, iproxy.isRunning { iproxy.terminate() }
         usbStopWork?.cancel()
         usbStopWork = nil
 
-        capture = nil
         server = nil
         iproxy = nil
 
         isRunning = false
-        state?.isRunning = false
+        state?.isRunning = wantsStreaming
         state?.clientCount = 0
         state?.currentFPS = 0
         Log.info("Mirroring stopped")
@@ -334,9 +435,7 @@ final class Engine {
     /// Scale changes the resolution, so the stream has to be rebuilt; there
     /// is a brief interruption.
     func applyScale() async {
-        guard isRunning else { return }
-        await stop()
-        try? await start()
+        requestRecovery()
     }
 
     /// Picks a new pairing code and forgets every paired iPad. Wi-Fi viewers
@@ -431,36 +530,124 @@ final class Engine {
         state?.connection = .wifi
     }
 
-    // MARK: - Sleep
+    // MARK: - Capture recovery
 
-    /// After the Mac sleeps and wakes, the capture stream can be dead.
-    /// Rebuild it on wake; otherwise the app looks like it's running but
-    /// produces no frames.
     func observeSleepWake() {
-        let center = NSWorkspace.shared.notificationCenter
-
-        center.addObserver(forName: NSWorkspace.willSleepNotification,
-                           object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.isRunning else { return }
-                self.wasRunningBeforeSleep = true
-                await self.stop()
-            }
+        guard !observingSession else { return }
+        observingSession = true
+        if let session = CGSessionCopyCurrentDictionary() as? [String: Any] {
+            screenLocked = session["CGSSessionScreenIsLocked"] as? Bool == true
+            sessionInactive = session["kCGSSessionOnConsoleKey"] as? Bool == false
         }
+        let center = NSWorkspace.shared.notificationCenter
+        let distributed = DistributedNotificationCenter.default()
+        observe(center, NSWorkspace.willSleepNotification, "sleep") { $0.sleeping = true }
+        observe(center, NSWorkspace.didWakeNotification, "wake") { $0.sleeping = false }
+        observe(center, NSWorkspace.sessionDidResignActiveNotification, "session inactive") { $0.sessionInactive = true }
+        observe(center, NSWorkspace.sessionDidBecomeActiveNotification, "session active") { $0.sessionInactive = false }
+        observe(distributed, .init("com.apple.screenIsLocked"), "screen locked") { $0.screenLocked = true }
+        observe(distributed, .init("com.apple.screenIsUnlocked"), "screen unlocked") { $0.screenLocked = false }
+    }
 
-        center.addObserver(forName: NSWorkspace.didWakeNotification,
-                           object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.wasRunningBeforeSleep else { return }
-                self.wasRunningBeforeSleep = false
-                // The display layout may have changed while asleep.
-                try? await self.loadDisplays()
-                try? await self.start()
+    private func observe(_ center: NotificationCenter, _ name: Notification.Name, _ reason: String,
+                         change: @escaping @MainActor (Engine) -> Void) {
+        center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            // These notifications are delivered on the main queue. Apply the
+            // state change in the callback, in the order the system posts it.
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                change(self)
+                self.requestRecovery(reason)
             }
         }
     }
 
-    private var wasRunningBeforeSleep = false
+    private func interruptTransport() {
+        h264?.stopTransport()
+        server?.stop()
+    }
+
+    private func showWaitingStatus(_ detail: String? = nil) {
+        state?.statusText = captureSuspended
+            ? "Stream paused while the Mac is locked or asleep."
+            : detail ?? "Waiting for the selected display…"
+        state?.currentFPS = 0
+    }
+
+    private func requestRecovery(_ reason: String = "capture settings changed") {
+        guard wantsStreaming else { return }
+        Log.info("Restoring capture: \(reason)")
+        needsRebuild = true
+        showWaitingStatus()
+        interruptTransport()
+        scheduleRecovery()
+    }
+
+    private func scheduleRecovery() {
+        guard recoveryTask == nil, wantsStreaming else { return }
+        recoveryTask = Task { @MainActor [weak self] in await self?.recoverCapture() }
+    }
+
+    private func recoverCapture() async {
+        defer { recoveryTask = nil }
+        while wantsStreaming && !Task.isCancelled {
+            if transitioning {
+                try? await Task.sleep(for: .milliseconds(50))
+                continue
+            }
+            if needsRebuild {
+                needsRebuild = false
+                await stopCapture()
+                continue
+            }
+            guard !captureSuspended, !isRunning else { return }
+            do {
+                try await startCapture()
+                Log.info("Capture restored")
+            } catch {
+                guard wantsStreaming, !Task.isCancelled else { return }
+                if needsRebuild || captureSuspended { continue }
+                if isIntentionalStop(error) {
+                    wantsStreaming = false
+                    state?.isRunning = false
+                    state?.statusText = error.localizedDescription
+                    return
+                }
+                showWaitingStatus(error.localizedDescription)
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func isMissingCaptureSource(_ error: Error) -> Bool {
+        guard let code = (error as? SCStreamError)?.code else { return false }
+        switch code {
+        case .noDisplayList, .noCaptureSource, .noWindowList, .failedNoMatchingApplicationContext:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func isIntentionalStop(_ error: Error) -> Bool {
+        guard let code = (error as? SCStreamError)?.code else { return false }
+        switch code {
+        case .userStopped, .userDeclined, .missingEntitlements:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func captureStopped(_ error: Error) async {
+        guard wantsStreaming, !needsRebuild else { return }
+        if !captureSuspended && isIntentionalStop(error) {
+            await stop()
+            state?.statusText = error.localizedDescription
+        } else {
+            requestRecovery(error.localizedDescription)
+        }
+    }
 
     // MARK: - Measurement
 
@@ -478,6 +665,10 @@ final class Engine {
 
     private func sample() {
         guard let capture, let server else { return }
+        if let selectedDisplay, CGDisplayIsActive(selectedDisplay.id) == 0 {
+            requestRecovery("selected display became unavailable")
+            return
+        }
 
         let now = Date()
         let elapsed = now.timeIntervalSince(lastSampleTime)
@@ -513,11 +704,14 @@ final class Engine {
 
 enum EngineError: LocalizedError {
     case noDisplay
+    case selectedDisplayUnavailable
 
     var errorDescription: String? {
         switch self {
         case .noDisplay:
             return "No virtual display found. Create one in BetterDisplay, or pick a display in Settings."
+        case .selectedDisplayUnavailable:
+            return "Waiting for the selected display to become available."
         }
     }
 }

@@ -42,6 +42,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Called for every frame. Fan-out to multiple clients is done by
     /// `StreamServer.broadcast`.
     var onFrame: ((EncodedFrame) -> Void)?
+    var onStopped: ((Error) -> Void)?
 
     private(set) var displayWidth: Int = 0
     private(set) var displayHeight: Int = 0
@@ -244,8 +245,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         Log.error("Capture stopped: \(error.localizedDescription)")
-        Log.info("Usually this means the mirrored display was disconnected or switched to mirroring.")
-        Log.info("Reconnect the virtual display and restart.")
+        onStopped?(error)
     }
 
     // MARK: - Encode
