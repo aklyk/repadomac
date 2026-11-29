@@ -18,12 +18,15 @@ extern const CFStringRef kVTVideoDecoderSpecification_RequireHardwareAccelerated
 extern const CFStringRef kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder;
 
 @interface H264Decoder ()
-- (void)outputBuffer:(CVPixelBufferRef)buffer status:(OSStatus)status presentationTime:(CMTime)time;
+- (void)outputBuffer:(CVPixelBufferRef)buffer status:(OSStatus)status presentationTime:(CMTime)time region:(CGRect)region;
 @end
+
+typedef struct { CMTime time; CGRect region; } FrameContext;
 
 static void onPicture(void *ref, void *frameRef, OSStatus status, uint32_t flags, CVImageBufferRef buffer,
                       CMTime pts, CMTime duration) {
-    [(H264Decoder *)ref outputBuffer:buffer status:status presentationTime:frameRef ? *(const CMTime *)frameRef : kCMTimeInvalid];
+    const FrameContext *frame = frameRef;
+    if (frame) [(H264Decoder *)ref outputBuffer:buffer status:status presentationTime:frame->time region:frame->region];
 }
 
 @implementation H264Decoder {
@@ -84,13 +87,14 @@ static void onPicture(void *ref, void *frameRef, OSStatus status, uint32_t flags
     [super dealloc];
 }
 
-- (void)outputBuffer:(CVPixelBufferRef)buffer status:(OSStatus)status presentationTime:(CMTime)time {
+- (void)outputBuffer:(CVPixelBufferRef)buffer status:(OSStatus)status presentationTime:(CMTime)time region:(CGRect)region {
     if (status || !buffer) return;
     atomic_store(&_outputOK, true);
-    [_output decoder:self didDecode:buffer presentationTime:time];
+    [_output decoder:self didDecode:buffer presentationTime:time region:region];
 }
 
-- (BOOL)decode:(NSData *)frame sequence:(uint32_t)sequence presentationTime:(CMTime)time keyframe:(BOOL)keyframe {
+- (BOOL)decode:(NSData *)frame sequence:(uint32_t)sequence presentationTime:(CMTime)time
+    keyframe:(BOOL)keyframe region:(CGRect)region {
     size_t size = frame.length;
     CMBlockBufferRef block = NULL;
     CMSampleBufferRef sample = NULL;
@@ -110,9 +114,10 @@ static void onPicture(void *ref, void *frameRef, OSStatus status, uint32_t flags
                                  kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
     }
     atomic_store(&_outputOK, false);
-    // The callback runs before the wait below returns. Pass the capture time
-    // separately so toggling audio leaves the decoder's sequence clock intact.
-    result = VTDecompressionSessionDecodeFrame(_session, sample, 0, &time, NULL);
+    // The callback runs before the wait returns. Keep capture timing and
+    // coordinates separate from the decoder's sequence clock.
+    FrameContext context = {time, region};
+    result = VTDecompressionSessionDecodeFrame(_session, sample, 0, &context, NULL);
     if (result == noErr) result = VTDecompressionSessionWaitForAsynchronousFrames(_session);
     CFRelease(sample);
     BOOL produced = atomic_load(&_outputOK);

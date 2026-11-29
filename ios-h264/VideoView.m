@@ -17,10 +17,11 @@ static GLuint compileShader(GLenum type, const GLchar *source) {
 @implementation VideoView {
     CVOpenGLESTextureCacheRef _cache;
     CVPixelBufferRef _current;
+    CVPixelBufferRef _fullFrame;
     GLuint _program;
     GLint _ySampler, _uvSampler;
     CGSize _videoSize;
-    CGRect _sourceRegion;
+    CGRect _sourceRegion, _frameRegion;
     BOOL _drew;
     BOOL _reportedTextureError;
 }
@@ -34,7 +35,7 @@ static GLuint compileShader(GLenum type, const GLchar *source) {
         self.enableSetNeedsDisplay = NO;
         self.multipleTouchEnabled = YES;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        _sourceRegion = IPSFullVideoRegion();
+        _sourceRegion = _frameRegion = IPSFullVideoRegion();
     }
     return self;
 }
@@ -90,18 +91,37 @@ static GLuint compileShader(GLenum type, const GLchar *source) {
     if (CGRectIsEmpty(region)) region = IPSFullVideoRegion();
     if (CGRectEqualToRect(_sourceRegion, region)) return;
     _sourceRegion = region;
+    if (!CGRectEqualToRect(_frameRegion, IPSFullVideoRegion()) && !IPSRegionsMatch(_frameRegion, region)) {
+        // Restore the last full frame immediately while the Mac changes its
+        // capture back. The decoder queue remains the same size.
+        if (_current) CVPixelBufferRelease(_current);
+        _current = _fullFrame;
+        _fullFrame = NULL;
+        _frameRegion = IPSFullVideoRegion();
+    }
     if (_current) [self display];
 }
 
-- (BOOL)displayVideo:(CVPixelBufferRef)buffer {
+- (BOOL)displayVideo:(CVPixelBufferRef)buffer region:(CGRect)region {
+    CGRect full = IPSFullVideoRegion();
+    BOOL isFull = CGRectEqualToRect(region, full);
+    if (!isFull && !IPSRegionsMatch(_sourceRegion, region)) return NO;
     _videoSize = CGSizeMake(CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
     // Keep the displayed surface available when the stream is static. Zoom
     // redraws that surface in place without copying it or queuing frames.
     if (_current != buffer) {
         CVPixelBufferRetain(buffer);
+        if (isFull && _fullFrame) {
+            CVPixelBufferRelease(_fullFrame);
+            _fullFrame = NULL;
+        } else if (!isFull && _current && CGRectEqualToRect(_frameRegion, full)) {
+            _fullFrame = _current;
+            _current = NULL;
+        }
         if (_current) CVPixelBufferRelease(_current);
         _current = buffer;
     }
+    _frameRegion = region;
     _drew = NO;
     [self display];
     return _drew;
@@ -146,8 +166,9 @@ static void bindTexture(GLenum unit, CVOpenGLESTextureRef ref) {
         bindTexture(GL_TEXTURE1, uv);
         glUniform1i(_ySampler, 0);
         glUniform1i(_uvSampler, 1);
-        GLfloat left = CGRectGetMinX(_sourceRegion), right = CGRectGetMaxX(_sourceRegion);
-        GLfloat top = CGRectGetMinY(_sourceRegion), bottom = CGRectGetMaxY(_sourceRegion);
+        CGRect texture = CGRectEqualToRect(_frameRegion, IPSFullVideoRegion()) ? _sourceRegion : IPSFullVideoRegion();
+        GLfloat left = CGRectGetMinX(texture), right = CGRectGetMaxX(texture);
+        GLfloat top = CGRectGetMinY(texture), bottom = CGRectGetMaxY(texture);
         const GLfloat vertices[] = {-1,-1, left,bottom, 1,-1, right,bottom, -1,1, left,top, 1,1, right,top};
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices);
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices + 2);
@@ -169,6 +190,7 @@ static void bindTexture(GLenum unit, CVOpenGLESTextureRef ref) {
     if (_program) glDeleteProgram(_program);
     if (_cache) CFRelease(_cache);
     if (_current) CVPixelBufferRelease(_current);
+    if (_fullFrame) CVPixelBufferRelease(_fullFrame);
     [EAGLContext setCurrentContext:nil];
     [super dealloc];
 }

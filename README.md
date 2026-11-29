@@ -136,6 +136,10 @@ the picture dims while you select. Release to fit the selected area to the iPad
 screen while keeping its proportions. A tap or a small rectangle cancels the
 selection.
 
+The iPad zooms immediately. When the Mac display has more pixels than the
+video stream, the Mac then captures the selected region for sharper text
+at the current stream size. This works with built-in and virtual displays.
+
 Touch input maps to the corresponding part of the Mac display while zoomed.
 Clicking, scrolling and opening the keyboard or radial menu keep the zoom
 active. Choose the magnifying glass with a minus sign to reset immediately.
@@ -221,6 +225,11 @@ authenticated with AES-CBC and HMAC-SHA256.
   normalized coordinates, all big-endian. With phase support it appends
   one byte (1 for begin, 2 for change, 4 for end, 8 for cancel). Older peers
   use the eight-byte record.
+- **Region Zoom.** In the `c` reply, bit 2 advertises support for capturing
+  regions. The iPad sends `z` with four big-endian unsigned 16-bit normalized
+  edges in left, top, right, bottom order. An empty record restores the full
+  display. A cropped `V` or `v` frame sets bit 1 in the frame flags and
+  appends the same eight bytes to the video header before the H.264 data.
 - **Brightness.** The iPad sends an `l` record with a one-byte mode mask.
   Bit 0 enables the extended display and bit 1 enables mirroring. An empty
   request asks for a one-time reading for calibration. The reply contains a

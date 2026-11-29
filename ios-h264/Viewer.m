@@ -30,9 +30,10 @@ typedef struct {
     CVPixelBufferRef buffer;
     uint32_t timestamp;
     BOOL timed;
+    CGRect region;
 } Picture;
 enum { RemoteControlVersion = 1, MaxClipboardBytes = 128 * 1024, MaxKeyboardBytes = 4096 };
-enum { ScrollPhases = 1 << 1 };
+enum { ScrollPhases = 1 << 1, SharpRegionZoom = 1 << 2 };
 typedef NS_ENUM(uint8_t, IPSScrollPhase) {
     IPSScrollUnphased = 0, IPSScrollBegan = 1, IPSScrollChanged = 2, IPSScrollEnded = 4, IPSScrollCancelled = 8
 };
@@ -79,6 +80,20 @@ static uint16_t read16(const uint8_t *bytes) {
 static void put16(uint8_t *bytes, uint16_t value) {
     value = htons(value);
     memcpy(bytes, &value, 2);
+}
+
+static CGRect readZoomRegion(const uint8_t *bytes) {
+    uint16_t left = read16(bytes), top = read16(bytes + 2);
+    uint16_t right = read16(bytes + 4), bottom = read16(bytes + 6);
+    if (right <= left || bottom <= top) return CGRectNull;
+    return CGRectMake(left / 65535.0, top / 65535.0, (right - left) / 65535.0, (bottom - top) / 65535.0);
+}
+
+static void writeZoomRegion(CGRect region, uint8_t *bytes) {
+    put16(bytes, (uint16_t)lround(CGRectGetMinX(region) * 65535));
+    put16(bytes + 2, (uint16_t)lround(CGRectGetMinY(region) * 65535));
+    put16(bytes + 4, (uint16_t)lround(CGRectGetMaxX(region) * 65535));
+    put16(bytes + 6, (uint16_t)lround(CGRectGetMaxY(region) * 65535));
 }
 
 static BOOL writePacket(int fd, uint8_t type, const void *data, uint32_t length) {
@@ -177,7 +192,7 @@ static int dialWiFi(NSString *host) {
     NSString *_deviceID, *_key, *_pairedHost, *_manualHost, *_discoveredHost;
     BOOL _preferredUSB, _currentUSB, _modeRequested, _suspended;
     BOOL _remoteControls, _clipboardEnabled, _extendedControls;
-    BOOL _waitingForDisplay;
+    BOOL _waitingForDisplay, _supportsSharpZoom;
     StreamAudio *_audio;
     IPSBrightnessSync *_brightness;
     BOOL _systemAudioEnabled;
@@ -708,10 +723,17 @@ static int dialWiFi(NSString *host) {
                 NSUInteger header = timed ? 9 : 5;
                 CMTime time = timed ? CMTimeMake(read32(bytes + 5), StreamAudioRate) : CMTimeMake(sequence, 60);
                 BOOL keyframe = (bytes[4] & 1) != 0;
+                CGRect region = IPSFullVideoRegion();
+                if (bytes[4] & 2) {
+                    if (size <= header + 8) break;
+                    region = readZoomRegion(bytes + header);
+                    if (CGRectIsNull(region)) break;
+                    header += 8;
+                }
                 CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
                 BOOL tried = !needKeyframe || keyframe;
                 BOOL success = tried && [decoder decode:[payload subdataWithRange:NSMakeRange(header, size - header)]
-                                                 sequence:sequence presentationTime:time keyframe:keyframe];
+                                                 sequence:sequence presentationTime:time keyframe:keyframe region:region];
                 [_frameLock lock];
                 _received++;
                 _receivedBytes += networkBytes;
@@ -740,7 +762,8 @@ static int dialWiFi(NSString *host) {
     _primed = NO;
 }
 
-- (void)decoder:(H264Decoder *)decoder didDecode:(CVPixelBufferRef)buffer presentationTime:(CMTime)time {
+- (void)decoder:(H264Decoder *)decoder didDecode:(CVPixelBufferRef)buffer
+    presentationTime:(CMTime)time region:(CGRect)region {
     BOOL timed = time.timescale == StreamAudioRate;
     unsigned depth = timed ? TimedPictureQueueDepth : PictureQueueDepth;
     [_frameLock lock];
@@ -750,7 +773,7 @@ static int dialWiFi(NSString *host) {
     }
     if (!_pictureCount) _firstArrival = CFAbsoluteTimeGetCurrent();
     _pictures[(_firstPicture + _pictureCount++) % TimedPictureQueueDepth] =
-        (Picture){CVPixelBufferRetain(buffer), (uint32_t)time.value, timed};
+        (Picture){CVPixelBufferRetain(buffer), (uint32_t)time.value, timed, region};
     _decoded++;
     [_frameLock unlock];
 }
@@ -771,7 +794,7 @@ static int dialWiFi(NSString *host) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     _refreshes++;
     [_frameLock lock];
-    CVPixelBufferRef buffer = NULL;
+    Picture picture = {0};
     uint32_t presentation = 0;
     unsigned presentationEpoch = 0;
     if (!_pictureCount) {
@@ -794,16 +817,16 @@ static int dialWiFi(NSString *host) {
             (_primed || _pictureCount > 1 || now - _firstArrival >= 0.024);
         if (ready) {
             _primed = YES;
-            buffer = [self takePicture].buffer;
+            picture = [self takePicture];
             presentation = _displayToPresent;
             presentationEpoch = _displayPresentationEpoch;
         }
     }
     [_frameLock unlock];
-    if (buffer) {
+    if (picture.buffer) {
         if (presentation && presentation != _displayPresented) [self resetRegionZoom];
         CGSize previousSize = _picture.videoSize;
-        BOOL drawn = [_picture displayVideo:buffer];
+        BOOL drawn = [_picture displayVideo:picture.buffer region:picture.region];
         if (!CGSizeEqualToSize(previousSize, _picture.videoSize)) {
             [_regionSelection cancel];
             [self layoutRemoteOverlays];
@@ -822,7 +845,7 @@ static int dialWiFi(NSString *host) {
             }
 #endif
         }
-        CVPixelBufferRelease(buffer);
+        CVPixelBufferRelease(picture.buffer);
     }
     double elapsed = now - _statsTime;
     if (elapsed < 1) return;
@@ -899,6 +922,7 @@ static int dialWiFi(NSString *host) {
         uint8_t flags = ((const uint8_t *)data.bytes)[1];
         _clipboardEnabled = (flags & 1) != 0;
         _supportsScrollPhases = (flags & ScrollPhases) != 0;
+        _supportsSharpZoom = (flags & SharpRegionZoom) != 0;
         if (_clipboardEnabled) {
             if (_clipboardTracked) [self pasteboardChanged:nil];
             else _pasteboardChangeCount = [UIPasteboard generalPasteboard].changeCount;
@@ -945,6 +969,7 @@ static int dialWiFi(NSString *host) {
 }
 
 - (void)resetDisplayControl {
+    _supportsSharpZoom = NO;
     [self resetRegionZoom];
     _supportsScrollPhases = _scrollActive = NO;
     [_brightness resetHost];
@@ -1093,12 +1118,20 @@ static int dialWiFi(NSString *host) {
 }
 
 - (void)setZoomRegion:(CGRect)region {
+    uint8_t bytes[8];
+    BOOL full = CGRectEqualToRect(region, IPSFullVideoRegion());
+    if (_supportsSharpZoom && !full) {
+        writeZoomRegion(region, bytes);
+        region = readZoomRegion(bytes);
+        if (CGRectIsNull(region)) return;
+    }
     if (CGRectEqualToRect(_picture.sourceRegion, region)) return;
     [self releaseTouch];
     [self finishScroll:IPSScrollCancelled];
     _picture.sourceRegion = region;
     _wheel.regionZoomed = !CGRectEqualToRect(_picture.sourceRegion, IPSFullVideoRegion());
     [self layoutRemoteOverlays];
+    if (_supportsSharpZoom) [self enqueue:'z' data:full ? [NSData data] : [NSData dataWithBytes:bytes length:sizeof(bytes)]];
 }
 
 - (void)resetRegionZoom {

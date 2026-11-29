@@ -4,6 +4,14 @@ static inline CGRect IPSFullVideoRegion(void) {
     return CGRectMake(0, 0, 1, 1);
 }
 
+static inline BOOL IPSRegionsMatch(CGRect first, CGRect second) {
+    const CGFloat tolerance = 1.0 / 65535.0;
+    return fabs(first.origin.x - second.origin.x) <= tolerance &&
+           fabs(first.origin.y - second.origin.y) <= tolerance &&
+           fabs(first.size.width - second.size.width) <= tolerance &&
+           fabs(first.size.height - second.size.height) <= tolerance;
+}
+
 // The region uses normalized video coordinates, with the origin at the upper left.
 static inline CGRect IPSFitVideoRegion(CGRect bounds, CGSize video, CGRect region) {
     CGFloat width = video.width * region.size.width;

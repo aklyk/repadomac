@@ -33,6 +33,25 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         var error: Error?
     }
 
+    private struct CaptureRegion: Equatable {
+        let wire: Data
+        let rect: CGRect
+
+        init?(_ wire: Data, display: SCDisplay) {
+            guard wire.count == 8 else { return nil }
+            let edges = stride(from: 0, to: wire.count, by: 2)
+                .map { CGFloat(H264Wire.number(Data(wire.dropFirst($0).prefix(2)))) / 65535 }
+            guard edges[2] > edges[0], edges[3] > edges[1] else { return nil }
+            let rect = CGRect(x: edges[0] * CGFloat(display.width), y: edges[1] * CGFloat(display.height),
+                              width: (edges[2] - edges[0]) * CGFloat(display.width),
+                              height: (edges[3] - edges[1]) * CGFloat(display.height))
+            guard rect.width >= 2, rect.height >= 2,
+                  rect.width < CGFloat(display.width) || rect.height < CGFloat(display.height) else { return nil }
+            self.wire = wire
+            self.rect = rect
+        }
+    }
+
     var frameSize: CGSize { queue.sync { source.size } }
 
     private var source: CaptureSource
@@ -47,6 +66,12 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var audioOutputAttached = false
     private var configurationUpdate: SCStream?
     private var pendingCapture: PendingCapture?
+    private var requestedRegion: CaptureRegion?
+    private var configuredRegion: CaptureRegion?
+    private var encodedRegion: CaptureRegion?
+    private var verifyRegionFrames = false
+    private var retriedRegionReset = false
+    private var regionNeedsKeyframe = false
     private var encoder: VTCompressionSession?
     private var watchdog: DispatchSourceTimer?
     private var generation: UInt = 1
@@ -203,6 +228,11 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                 audioOutputAttached = false
                 configurationUpdate = nil
                 pendingCapture = nil
+                requestedRegion = nil
+                configuredRegion = nil
+                encodedRegion = nil
+                verifyRegionFrames = false
+                retriedRegionReset = false
                 source = next
                 mouse.useDisplay(display.displayID)
                 invalidateFocusCheck()
@@ -337,7 +367,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !stopped, let capture, configurationUpdate == nil else { return }
         let audio = wantsAudio
         let fps = captureFPS
-        guard configuredAudio != audio || configuredFPS != fps else { return }
+        let region = requestedRegion
+        let regionChanged = configuredRegion != region
+        guard configuredAudio != audio || configuredFPS != fps || regionChanged else { return }
         if audio && !audioOutputAttached {
             do {
                 try capture.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
@@ -349,18 +381,35 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
 
-        // FPS and audio share one configuration. Apply edits in order, including
-        // when the user changes a setting while a previous update is in flight.
+        // Apply FPS, audio and crop changes in order, including edits while
+        // a previous configuration update is in flight.
         let previousAudio = configuredAudio
+        let previousRegion = configuredRegion
+        if regionChanged { verifyRegionFrames = true }
         configurationUpdate = capture
-        capture.updateConfiguration(configuration(for: source, fps: fps, audio: audio)) { [weak self, weak capture] error in
+        capture.updateConfiguration(configuration(for: source, fps: fps, audio: audio, region: region)) { [weak self, weak capture] error in
             self?.queue.async { [weak self, weak capture] in
                 guard let self, let capture, !self.stopped, self.capture === capture else { return }
                 self.configurationUpdate = nil
                 self.configuredFPS = fps
                 self.configuredAudio = audio
+                self.configuredRegion = region
+                if region == nil && error == nil { self.retriedRegionReset = false }
                 if let error {
-                    self.onError?("Could not update the capture settings: \(error.localizedDescription)")
+                    if regionChanged {
+                        Log.debug("H.264 region update failed: \(error.localizedDescription)")
+                        if region != nil, self.requestedRegion == region {
+                            // Restore a verified full-size feed on crop failure.
+                            self.requestedRegion = nil
+                        } else if region == nil, self.requestedRegion == nil, !self.retriedRegionReset {
+                            self.retriedRegionReset = true
+                            self.configuredRegion = previousRegion
+                        } else if region == nil, self.requestedRegion == nil {
+                            self.onError?("Could not restore the full display: \(error.localizedDescription)")
+                        }
+                    } else {
+                        self.onError?("Could not update the capture settings: \(error.localizedDescription)")
+                    }
                     if audio != previousAudio, audio && self.wantsAudio {
                         self.configuredAudio = previousAudio
                         self.applySystemAudio(false)
@@ -410,6 +459,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         inEncoder = 0
         lastConfig = nil
         wantsKeyframe = true
+        regionNeedsKeyframe = false
         if let encoder { VTCompressionSessionInvalidate(encoder) }
         encoder = replacement
         appliedBitrate = bitrate
@@ -431,7 +481,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                  configuration: configuration(for: source, fps: fps), delegate: self)
     }
 
-    private func configuration(for source: CaptureSource, fps: Int, audio: Bool = false) -> SCStreamConfiguration {
+    private func configuration(for source: CaptureSource, fps: Int, audio: Bool = false,
+                               region: CaptureRegion? = nil) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = source.width
         config.height = source.height
@@ -443,6 +494,12 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         config.queueDepth = 3
         config.showsCursor = true
         config.scalesToFit = true
+        if let region {
+            // The iPad restores the selected aspect ratio when presenting
+            // this texture, so the hardware encoder keeps its fixed size.
+            config.sourceRect = region.rect
+            config.preservesAspectRatio = false
+        }
         if audio {
             config.capturesAudio = true
             config.sampleRate = H264Audio.sampleRate
@@ -492,13 +549,48 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         guard type == .screen, let image = sample.imageBuffer else { return }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let raw = attachments.first?[.status] as? Int, raw != SCFrameStatus.complete.rawValue { return }
+        let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
+        if let raw = info?[.status] as? Int, raw != SCFrameStatus.complete.rawValue { return }
         if stream === pendingCapture?.stream {
             pendingCapture?.firstPicture = sample
-        } else if stream === capture {
+        } else if stream === capture, acceptRegionFrame(info) {
             encode(sample, image: image)
         }
+    }
+
+    private func acceptRegionFrame(_ info: [SCStreamFrameInfo: Any]?) -> Bool {
+        guard verifyRegionFrames else { return true }
+        guard let value = info?[.screenRect] as? NSDictionary,
+              let screenRect = CGRect(dictionaryRepresentation: value as CFDictionary) else { return false }
+        let display = CGDisplayBounds(source.display.displayID)
+        func matches(_ rect: CGRect) -> Bool {
+            abs(rect.minX - screenRect.minX) < 0.02 && abs(rect.minY - screenRect.minY) < 0.02 &&
+            abs(rect.width - screenRect.width) < 0.02 && abs(rect.height - screenRect.height) < 0.02
+        }
+        let region: CaptureRegion?
+        if matches(display) {
+            region = nil
+            if configuredRegion == nil && requestedRegion == nil && configurationUpdate == nil {
+                verifyRegionFrames = false
+            }
+        } else if let requestedRegion,
+                  matches(requestedRegion.rect.offsetBy(dx: display.minX, dy: display.minY)) {
+            region = requestedRegion
+        } else {
+            return false
+        }
+        if encodedRegion != region {
+            encodedRegion = region
+            // Ignore callbacks for previous geometry. The next frame is an
+            // IDR in the same encoder and carries its own coordinates.
+            generation &+= 1
+            inEncoder = 0
+            wantsKeyframe = true
+            regionNeedsKeyframe = true
+            nextPictureTime = -.infinity
+            Log.debug("H.264 \(region == nil ? "full display restored" : "sharp region active")")
+        }
+        return true
     }
 
     private func encode(_ sample: CMSampleBuffer, image: CVImageBuffer, firstPictureOfSource: Bool = false) {
@@ -537,6 +629,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[String: Any]]
         let keyframe = attachments?.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool != true
+        if regionNeedsKeyframe && !keyframe {
+            wantsKeyframe = true
+            return
+        }
         if keyframe, let exts = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Data],
            let avcc = exts["avcC"], avcc != lastConfig {
             lastConfig = avcc
@@ -546,22 +642,25 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         guard lastConfig != nil else { wantsKeyframe = true; return }
         let time = wantsAudio ? H264Audio.timestamp(sample.presentationTimeStamp) : nil
         let size = CMBlockBufferGetDataLength(block)
-        let headerSize = time == nil ? 5 : 9
+        let headerSize = (time == nil ? 5 : 9) + (encodedRegion?.wire.count ?? 0)
         guard size > 0, size <= H264Wire.maxVideoBytes - headerSize else { wantsKeyframe = true; return }
         var data = Data(count: size)
         let result = data.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: $0.baseAddress!) }
         guard result == noErr else { wantsKeyframe = true; return }
+        regionNeedsKeyframe = false
 
         lastSequence &+= 1
         unacknowledged.append(lastSequence)
         sentAt[lastSequence] = .now()
         encoded += 1
-        var header = H264Wire.be(lastSequence) + Data([keyframe ? 1 : 0])
+        let flags: UInt8 = (keyframe ? 1 : 0) | (encodedRegion == nil ? 0 : 2)
+        var header = H264Wire.be(lastSequence) + Data([flags])
         var type: UInt8 = 0x56  // V
         if let time {
             header.append(H264Wire.be(time))
             type = H264Audio.timedVideo
         }
+        if let encodedRegion { header.append(encodedRegion.wire) }
         sentBytes += transport.send(type, header + data)
     }
 
@@ -572,6 +671,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         controlEpoch &+= 1
         remoteControls = false
         extendedControls = false
+        requestedRegion = nil
         refreshCaptureConfiguration()
         displayControls = false
         displayToPresent = 0
@@ -628,7 +728,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private func announceRemoteControls() {
         let enabled = remoteControls && Settings.shared.clipboardSyncEnabled
         if remoteControls {
-            let flags = RemoteControlRecord.scrollPhasesFlag | (enabled ? RemoteControlRecord.clipboardFlag : 0)
+            let flags = RemoteControlRecord.scrollPhasesFlag | RemoteControlRecord.regionZoomFlag |
+                (enabled ? RemoteControlRecord.clipboardFlag : 0)
             transport.send(RemoteControlRecord.capabilities, Data([RemoteControlRecord.version, flags]))
         }
         let epoch = controlEpoch
@@ -656,6 +757,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                   let target = data.first.flatMap(RemoteDisplaySource.init(rawValue:)),
                   let onDisplayRequest {
             changingDisplay = true
+            requestedRegion = nil
+            refreshCaptureConfiguration()
             mouse.releaseInputs()
             invalidateFocusCheck()
             onDisplayRequest(target)
@@ -746,6 +849,20 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         guard remoteControls else { return }
+        if type == RemoteControlRecord.regionZoom {
+            guard !inputBlocked else { return }
+            if data.isEmpty {
+                requestedRegion = nil
+            } else {
+                guard let mode = CGDisplayCopyDisplayMode(source.display.displayID),
+                      Double(mode.pixelWidth) >= Double(source.width) * 1.05,
+                      Double(mode.pixelHeight) >= Double(source.height) * 1.05,
+                      let region = CaptureRegion(data, display: source.display) else { return }
+                requestedRegion = region
+            }
+            refreshCaptureConfiguration()
+            return
+        }
         if type == RemoteControlRecord.brightness {
             handleBrightness(data)
             return
