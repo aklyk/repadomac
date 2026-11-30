@@ -1,4 +1,5 @@
 #import "RemoteOverlay.h"
+#import <UIKit/UIGestureRecognizerSubclass.h>
 #import <QuartzCore/QuartzCore.h>
 
 @implementation IPSRemoteKeyboard
@@ -83,6 +84,74 @@ static const CGFloat WheelRadius = 113.0;
 static const CGFloat WheelInnerRadius = 51.0;
 static const CGFloat WheelOuterRadius = 149.0;
 static const CGFloat EdgeWidth = 20.0;
+static const CGFloat EdgeSwipeTravel = 14.0;
+
+@interface IPSRemoteMenuSwipe : UIGestureRecognizer
+@property (nonatomic, readonly) CGPoint startPoint;
+@property (nonatomic, readonly) CGPoint point;
+@property (nonatomic, readonly) BOOL leftEdge;
+@end
+
+@implementation IPSRemoteMenuSwipe {
+    UITouch *_touch;
+}
+@synthesize startPoint = _startPoint, point = _point, leftEdge = _leftEdge;
+
+- (void)reset {
+    _touch = nil;
+    [super reset];
+}
+
+- (void)finishWithState:(UIGestureRecognizerState)state {
+    self.state = self.state == UIGestureRecognizerStatePossible ? UIGestureRecognizerStateFailed : state;
+}
+
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (_touch || touches.count != 1) {
+        [self finishWithState:UIGestureRecognizerStateCancelled];
+        return;
+    }
+    UITouch *touch = [touches anyObject];
+    CGPoint point = [touch locationInView:self.view];
+    CGRect bounds = self.view.bounds;
+    BOOL left = point.x < CGRectGetMinX(bounds) + EdgeWidth;
+    BOOL right = point.x >= CGRectGetMaxX(bounds) - EdgeWidth;
+    // Keep clear of the iPad's top-edge system gesture.
+    if (point.y < CGRectGetMinY(bounds) + 22 || !CGRectContainsPoint(bounds, point) || (!left && !right)) {
+        self.state = UIGestureRecognizerStateFailed;
+        return;
+    }
+    _touch = touch;
+    _startPoint = _point = point;
+    _leftEdge = left;
+}
+
+- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (!_touch || ![touches containsObject:_touch]) return;
+    _point = [_touch locationInView:self.view];
+    if (self.state != UIGestureRecognizerStatePossible) {
+        self.state = UIGestureRecognizerStateChanged;
+        return;
+    }
+    CGFloat inward = _leftEdge ? _point.x - _startPoint.x : _startPoint.x - _point.x;
+    CGFloat vertical = fabs(_point.y - _startPoint.y);
+    if (inward > EdgeSwipeTravel && inward > vertical) {
+        self.state = UIGestureRecognizerStateBegan;
+    } else if (inward < -EdgeSwipeTravel || (vertical > EdgeSwipeTravel && vertical >= inward)) {
+        self.state = UIGestureRecognizerStateFailed;
+    }
+}
+
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    if (!_touch || ![touches containsObject:_touch]) return;
+    _point = [_touch locationInView:self.view];
+    [self finishWithState:UIGestureRecognizerStateEnded];
+}
+
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    [self finishWithState:UIGestureRecognizerStateCancelled];
+}
+@end
 
 static CGPoint wheelPoint(CGPoint center, CGFloat distance, CGFloat angle, BOOL leftEdge) {
     CGFloat x = distance * cos(angle);
@@ -224,8 +293,7 @@ static void icon(CGContextRef ctx, CGPoint point, IPSRemoteMenuAction action,
 
 @implementation IPSRemoteMenu {
     IPSWheelDrawing *_wheel;
-    UITouch *_touch;
-    CGPoint _start;
+    IPSRemoteMenuSwipe *_edgeSwipe;
     CGPoint _anchor;
     BOOL _open, _leftEdge;
     BOOL _regionZoomed;
@@ -245,8 +313,9 @@ static void icon(CGContextRef ctx, CGPoint point, IPSRemoteMenuAction action,
 
 - (id)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
-    self.multipleTouchEnabled = YES;
+    self.userInteractionEnabled = NO;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _edgeSwipe = [[IPSRemoteMenuSwipe alloc] initWithTarget:self action:@selector(handleEdgeSwipe:)];
     _wheel = [[[IPSWheelDrawing alloc] initWithFrame:CGRectZero] autorelease];
     _wheel.backgroundColor = [UIColor clearColor];
     _wheel.alpha = 0;
@@ -256,47 +325,51 @@ static void icon(CGContextRef ctx, CGPoint point, IPSRemoteMenuAction action,
     return self;
 }
 
-- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    // Keep clear of the iPad's top-edge system gesture.
-    if (point.y < 22 || !CGRectContainsPoint(self.bounds, point)) return NO;
-    return point.x < EdgeWidth || point.x >= self.bounds.size.width - EdgeWidth;
+- (void)dealloc {
+    [_edgeSwipe removeTarget:self action:@selector(handleEdgeSwipe:)];
+    [_edgeSwipe release];
+    [super dealloc];
 }
 
-- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
-    if (_touch || touches.count != 1) { [self closeWheel]; _touch = nil; return; }
-    _touch = [touches anyObject];
-    _start = [_touch locationInView:self];
-    _leftEdge = _start.x < EdgeWidth;
+- (UIGestureRecognizer *)edgeSwipe { return _edgeSwipe; }
+
+- (void)openWheelAt:(CGPoint)start leftEdge:(BOOL)leftEdge {
+    _leftEdge = leftEdge;
+    CGFloat halfHeight = WheelOuterRadius + 5;
+    CGFloat bottom = self.keyboardTop > 0 ? self.keyboardTop : self.bounds.size.height;
+    CGFloat y = MAX(halfHeight, MIN(bottom - halfHeight, start.y));
+    _anchor = CGPointMake(_leftEdge ? 4 : self.bounds.size.width - 4, y);
+    _wheel.frame = CGRectMake(_leftEdge ? 0 : _anchor.x - halfHeight, y - halfHeight,
+                              halfHeight + 4, 2 * halfHeight);
+    _wheel.anchor = CGPointMake(_leftEdge ? 4 : halfHeight, halfHeight);
+    _wheel.leftEdge = _leftEdge;
+    _wheel.disconnected = self.disconnected;
+    _wheel.offersDisplaySwitch = self.offersDisplaySwitch;
+    _wheel.showingMacBook = self.showingMacBook;
+    _wheel.selection = -1;
+    _open = YES;
+    [_wheel setNeedsDisplay];
+    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ _wheel.alpha = 1; } completion:nil];
 }
 
-- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
-    if (!_touch || ![touches containsObject:_touch]) return;
-    CGPoint point = [_touch locationInView:self];
-    CGFloat travel = _leftEdge ? point.x - _start.x : _start.x - point.x;
-    if (!_open && travel > 14) {
-        CGFloat halfHeight = WheelOuterRadius + 5;
-        CGFloat bottom = self.keyboardTop > 0 ? self.keyboardTop : self.bounds.size.height;
-        CGFloat y = MAX(halfHeight, MIN(bottom - halfHeight, _start.y));
-        _anchor = CGPointMake(_leftEdge ? 4 : self.bounds.size.width - 4, y);
-        _wheel.frame = CGRectMake(_leftEdge ? 0 : _anchor.x - halfHeight, y - halfHeight,
-                                  halfHeight + 4, 2 * halfHeight);
-        _wheel.anchor = CGPointMake(_leftEdge ? 4 : halfHeight, halfHeight);
-        _wheel.leftEdge = _leftEdge;
-        _wheel.disconnected = self.disconnected;
-        _wheel.offersDisplaySwitch = self.offersDisplaySwitch;
-        _wheel.showingMacBook = self.showingMacBook;
-        _wheel.selection = -1;
-        _open = YES;
-        [_wheel setNeedsDisplay];
-        [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{ _wheel.alpha = 1; } completion:nil];
+- (void)handleEdgeSwipe:(IPSRemoteMenuSwipe *)swipe {
+    CGPoint point = [self convertPoint:swipe.point fromView:swipe.view];
+    if (swipe.state == UIGestureRecognizerStateBegan) {
+        [self openWheelAt:[self convertPoint:swipe.startPoint fromView:swipe.view] leftEdge:swipe.leftEdge];
     }
-    if (_open) {
-        NSInteger selection = [self selectionAt:point];
-        if (selection != _wheel.selection) {
-            _wheel.selection = selection;
-            [_wheel setNeedsDisplay];
-        }
+    if (!_open) return;
+    if (swipe.state == UIGestureRecognizerStateCancelled) {
+        [self closeWheel];
+        return;
+    }
+    NSInteger selection = [self selectionAt:point];
+    if (swipe.state == UIGestureRecognizerStateEnded) {
+        [self closeWheel];
+        if (selection >= 0) [_delegate remoteMenuSelected:[_wheel actionAtIndex:(NSUInteger)selection]];
+    } else if (selection != _wheel.selection) {
+        _wheel.selection = selection;
+        [_wheel setNeedsDisplay];
     }
 }
 
@@ -306,19 +379,6 @@ static void icon(CGContextRef ctx, CGPoint point, IPSRemoteMenuAction action,
     if (dx < 20 || hypot(dx, dy) < WheelInnerRadius) return -1;
     NSInteger count = (NSInteger)_wheel.actionCount;
     return MIN(count - 1, MAX(0, (NSInteger)floor((atan2(dy, dx) + M_PI_2) * count / M_PI)));
-}
-
-- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
-    if (!_touch || ![touches containsObject:_touch]) return;
-    NSInteger selection = _open ? [self selectionAt:[_touch locationInView:self]] : -1;
-    _touch = nil;
-    [self closeWheel];
-    if (selection >= 0) [_delegate remoteMenuSelected:[_wheel actionAtIndex:(NSUInteger)selection]];
-}
-
-- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
-    _touch = nil;
-    [self closeWheel];
 }
 
 - (void)closeWheel {

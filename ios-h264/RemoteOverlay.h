@@ -37,10 +37,10 @@ enum {
 - (void)resetModifiers;
 @end
 
-/// Captures touches starting in either edge strip. Its animated wheel stays
-/// in this overlay while the video view and its coordinate space stay fixed.
+/// Draws the wheel for an inward swipe from either edge of the video view.
 @interface IPSRemoteMenu : UIView
 @property (nonatomic, assign) id<IPSRemoteOverlayDelegate> delegate;
+@property (nonatomic, readonly) UIGestureRecognizer *edgeSwipe;
 @property (nonatomic) BOOL disconnected;
 @property (nonatomic) BOOL offersDisplaySwitch;
 @property (nonatomic) BOOL showingMacBook;

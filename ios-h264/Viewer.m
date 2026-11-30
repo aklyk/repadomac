@@ -264,10 +264,6 @@ static int dialWiFi(NSString *host) {
     [tap requireGestureRecognizerToFail:multi];
     [drag requireGestureRecognizerToFail:multi];
     [hold requireGestureRecognizerToFail:multi];
-    for (UIGestureRecognizer *r in @[tap, drag, multi, hold]) {
-        r.delegate = self;
-        [_video addGestureRecognizer:r];
-    }
 
     _socket = -1;
     _socketLock = [[NSLock alloc] init];
@@ -316,6 +312,12 @@ static int dialWiFi(NSString *host) {
     _regionSelection = [[[IPSRegionSelection alloc] initWithFrame:_video.bounds] autorelease];
     _regionSelection.delegate = self;
     [_video addSubview:_regionSelection];
+    [tap requireGestureRecognizerToFail:_wheel.edgeSwipe];
+    [drag requireGestureRecognizerToFail:_wheel.edgeSwipe];
+    for (UIGestureRecognizer *r in @[_wheel.edgeSwipe, tap, drag, multi, hold]) {
+        r.delegate = self;
+        [_video addGestureRecognizer:r];
+    }
     _discovery = [[IPSDiscovery alloc] initWithServiceType:@"_ips-h264._tcp."];
     _discovery.delegate = self;
     [_discovery start];
@@ -1330,12 +1332,14 @@ static int dialWiFi(NSString *host) {
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)r shouldReceiveTouch:(UITouch *)touch {
-    return _regionSelection.hidden && !_waitingForDisplay && !_panel.isOpen && ![touch.view isDescendantOfView:_panel] &&
-        ![touch.view isDescendantOfView:_keys] && ![touch.view isDescendantOfView:_wheel];
+    return _regionSelection.hidden && !_panel.isOpen && ![touch.view isDescendantOfView:_panel] &&
+        ![touch.view isDescendantOfView:_keys] && (r == _wheel.edgeSwipe || !_waitingForDisplay);
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)r {
-    if (!_label.hidden || !_regionSelection.hidden || _waitingForDisplay || _panel.isOpen) return NO;
+    if (!_regionSelection.hidden || _panel.isOpen) return NO;
+    if (r == _wheel.edgeSwipe) return YES;
+    if (!_label.hidden || _waitingForDisplay) return NO;
     if ([r isKindOfClass:[IPSRemoteGestures class]]) {
         IPSRemoteGestures *gesture = (IPSRemoteGestures *)r;
         if (gesture.remoteAction <= IPSRemoteGestureShowDesktop) return YES;
