@@ -7,10 +7,12 @@ final class MouseInput {
     private var displayID: CGDirectDisplayID
     private let source = CGEventSource(stateID: .privateState)
     private var down = false
+    private var buttonModifiers: CGEventFlags = []
     private var at = CGPoint.zero
     private var scrollAnchor: CGPoint?
     private var lastClickAt = Date.distantPast
     private var lastClickLocation = CGPoint.zero
+    private var lastClickModifiers: CGEventFlags = []
     private var clickCount: Int64 = 1
 
     init(displayID: CGDirectDisplayID) { self.displayID = displayID }
@@ -27,7 +29,10 @@ final class MouseInput {
     }
 
     private func releaseButton() {
-        if down { post(.leftMouseUp); down = false }
+        guard down else { return }
+        post(.leftMouseUp, flags: buttonModifiers)
+        down = false
+        buttonModifiers = []
     }
 
     func point(for data: Data) -> CGPoint? {
@@ -49,23 +54,28 @@ final class MouseInput {
         func word(_ i: Int) -> UInt16 { UInt16(bytes[i]) << 8 | UInt16(bytes[i + 1]) }
         func point(_ i: Int) -> CGPoint { location(x: word(i), y: word(i + 2), bounds: bounds) }
         switch type {
-        case 0x54 where bytes.count == 5:
+        case 0x54 where bytes.count == 5 || (bytes.count == 6 && bytes[0] == 0):
             let point = point(1)
             switch bytes[0] {
             case 0:
                 releaseInputs()
+                // The optional modifier byte applies to the whole button press.
+                buttonModifiers = bytes.count == 6 ? RemoteControlRecord.modifierFlags(bytes[5]) : []
                 let now = Date()
                 let nearby = hypot(point.x - lastClickLocation.x, point.y - lastClickLocation.y) <= 5
-                clickCount = nearby && now.timeIntervalSince(lastClickAt) <= NSEvent.doubleClickInterval ? clickCount + 1 : 1
+                let repeatsClick = nearby && buttonModifiers == lastClickModifiers &&
+                    now.timeIntervalSince(lastClickAt) <= NSEvent.doubleClickInterval
+                clickCount = repeatsClick ? clickCount + 1 : 1
                 lastClickAt = now
                 lastClickLocation = point
+                lastClickModifiers = buttonModifiers
                 at = point
                 post(.mouseMoved)
-                post(.leftMouseDown)
+                post(.leftMouseDown, flags: buttonModifiers)
                 down = true
             case 1 where down:
                 at = point
-                post(.leftMouseDragged)
+                post(.leftMouseDragged, flags: buttonModifiers)
             case 2:
                 at = point
                 releaseButton()
@@ -91,9 +101,9 @@ final class MouseInput {
         }
     }
 
-    private func post(_ type: CGEventType, button: CGMouseButton = .left) {
+    private func post(_ type: CGEventType, button: CGMouseButton = .left, flags: CGEventFlags = []) {
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: at, mouseButton: button) else { return }
-        event.flags = []
+        event.flags = flags
         event.setIntegerValueField(.mouseEventClickState, value: button == .left ? clickCount : 1)
         event.post(tap: .cghidEventTap)
     }

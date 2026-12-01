@@ -23,8 +23,18 @@ enum RemoteControlRecord {
     static let batteryLevelFlag: UInt8 = 1 << 3
     static let batteryPowerFlag: UInt8 = 1 << 4
     static let displayListFlag: UInt8 = 1 << 5
+    static let pointerModifiersFlag: UInt8 = 1 << 6
     static let maxDisplayListBytes = 16 * 1024
     static let maxClipboardBytes = 128 * 1024
+
+    static func modifierFlags(_ bits: UInt8) -> CGEventFlags {
+        var flags: CGEventFlags = []
+        if bits & 1 != 0 { flags.insert(.maskCommand) }
+        if bits & 2 != 0 { flags.insert(.maskAlternate) }
+        if bits & 4 != 0 { flags.insert(.maskControl) }
+        if bits & 8 != 0 { flags.insert(.maskShift) }
+        return flags
+    }
 }
 
 enum RemoteDisplaySource {
@@ -60,13 +70,13 @@ final class RemoteKeyboard {
     func key(_ data: Data) {
         guard AXIsProcessTrusted(), data.count == 2, let code = data.first,
               Self.supportedKeys.contains(Int(code)), let modifiers = data.last else { return }
-        post(CGKeyCode(code), flags: Self.flags(modifiers))
+        post(CGKeyCode(code), flags: RemoteControlRecord.modifierFlags(modifiers))
     }
 
     func text(_ data: Data) {
         guard AXIsProcessTrusted(), data.count <= 4097, let modifiers = data.first,
               let text = String(data: data.dropFirst(), encoding: .utf8), !text.isEmpty else { return }
-        let flags = Self.flags(modifiers)
+        let flags = RemoteControlRecord.modifierFlags(modifiers)
         if !flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty {
             for character in text {
                 if let key = Self.shortcutKey(for: character) { post(key, flags: flags) }
@@ -146,15 +156,6 @@ final class RemoteKeyboard {
                 if error != nil { Log.debug("Could not open \(name)") }
             }
         }
-    }
-
-    private static func flags(_ bits: UInt8) -> CGEventFlags {
-        var flags: CGEventFlags = []
-        if bits & 1 != 0 { flags.insert(.maskCommand) }
-        if bits & 2 != 0 { flags.insert(.maskAlternate) }
-        if bits & 4 != 0 { flags.insert(.maskControl) }
-        if bits & 8 != 0 { flags.insert(.maskShift) }
-        return flags
     }
 
     private static let shortcutKeys: [Character: Int] = [

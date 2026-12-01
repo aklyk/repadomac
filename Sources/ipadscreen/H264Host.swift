@@ -762,7 +762,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         if remoteControls {
             let flags = RemoteControlRecord.scrollPhasesFlag | RemoteControlRecord.regionZoomFlag |
                 RemoteControlRecord.batteryLevelFlag | RemoteControlRecord.batteryPowerFlag |
-                RemoteControlRecord.displayListFlag |
+                RemoteControlRecord.displayListFlag | RemoteControlRecord.pointerModifiersFlag |
                 (enabled ? RemoteControlRecord.clipboardFlag : 0)
             transport.send(RemoteControlRecord.capabilities, Data([RemoteControlRecord.version, flags]))
         }

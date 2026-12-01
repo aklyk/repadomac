@@ -36,7 +36,8 @@ enum { RemoteControlVersion = 1, MaxClipboardBytes = 128 * 1024, MaxKeyboardByte
        MaxDisplayListBytes = 16 * 1024 };
 enum {
     ScrollPhases = 1 << 1, SharpRegionZoom = 1 << 2,
-    BatteryReporting = 1 << 3, BatteryPowerReporting = 1 << 4, DisplayListReporting = 1 << 5
+    BatteryReporting = 1 << 3, BatteryPowerReporting = 1 << 4, DisplayListReporting = 1 << 5,
+    PointerModifiers = 1 << 6
 };
 typedef NS_ENUM(uint8_t, IPSScrollPhase) {
     IPSScrollUnphased = 0, IPSScrollBegan = 1, IPSScrollChanged = 2, IPSScrollEnded = 4, IPSScrollCancelled = 8
@@ -196,6 +197,7 @@ static int dialWiFi(NSString *host) {
     NSString *_deviceID, *_key, *_pairedHost, *_manualHost, *_discoveredHost;
     BOOL _preferredUSB, _currentUSB, _modeRequested, _suspended;
     BOOL _remoteControls, _clipboardEnabled, _extendedControls;
+    BOOL _supportsPointerModifiers;
     BOOL _waitingForDisplay, _supportsSharpZoom;
     BOOL _hasShownVideo;
     StreamAudio *_audio;
@@ -953,6 +955,7 @@ static int dialWiFi(NSString *host) {
         if (firstControls && (flags & DisplayListReporting)) [self enqueue:'D' data:[NSData data]];
         _clipboardEnabled = (flags & 1) != 0;
         _supportsScrollPhases = (flags & ScrollPhases) != 0;
+        _supportsPointerModifiers = (flags & PointerModifiers) != 0;
         _supportsSharpZoom = (flags & SharpRegionZoom) != 0;
         if (_clipboardEnabled) {
             if (_clipboardTracked) [self pasteboardChanged:nil];
@@ -1005,6 +1008,7 @@ static int dialWiFi(NSString *host) {
     _supportsSharpZoom = NO;
     [self resetRegionZoom];
     _supportsScrollPhases = _scrollActive = NO;
+    _supportsPointerModifiers = NO;
     [_brightness resetHost];
     [self updateBrightnessSettings];
     _waitingForDisplay = NO;
@@ -1493,10 +1497,19 @@ static int dialWiFi(NSString *host) {
     put16(out + 2, (uint16_t)(source.y * 65535));
 }
 
-- (void)mouse:(uint8_t)phase point:(CGPoint)point {
-    uint8_t bytes[5] = {phase};
+- (NSUInteger)mousePacket:(uint8_t *)bytes phase:(uint8_t)phase point:(CGPoint)point {
+    bytes[0] = phase;
     [self coordinates:point into:bytes + 1];
-    [self enqueue:'T' data:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
+    uint8_t modifiers = phase == 0 && _supportsPointerModifiers ? _keys.modifiers : 0;
+    if (!modifiers) return 5;
+    bytes[5] = modifiers;
+    return 6;
+}
+
+- (void)mouse:(uint8_t)phase point:(CGPoint)point {
+    uint8_t bytes[6];
+    NSUInteger length = [self mousePacket:bytes phase:phase point:point];
+    [self enqueue:'T' data:[NSData dataWithBytes:bytes length:length]];
 }
 
 - (void)releaseTouch {
@@ -1508,11 +1521,11 @@ static int dialWiFi(NSString *host) {
 }
 
 - (void)tapAt:(CGPoint)p {
-    uint8_t bytes[5] = {0};
-    [self coordinates:p into:bytes + 1];
-    [self enqueue:'T' data:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
+    uint8_t bytes[6];
+    NSUInteger length = [self mousePacket:bytes phase:0 point:p];
+    [self enqueue:'T' data:[NSData dataWithBytes:bytes length:length]];
     bytes[0] = 2;
-    [self enqueue:'T' data:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
+    [self enqueue:'T' data:[NSData dataWithBytes:bytes length:5]];
     _lastTap = CGPointMake(read16(bytes + 1) / 65535.0, read16(bytes + 3) / 65535.0);
     _hasTap = YES;
     BOOL open = _keyboard.isFirstResponder;
