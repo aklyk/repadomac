@@ -38,6 +38,7 @@ final class Settings {
         static let touchEnabled = "touchEnabled"
         static let clipboardSyncEnabled = "clipboardSyncEnabled"
         static let systemAudioEnabled = "systemAudioEnabled"
+        static let showIPadBatteryPercentage = "showIPadBatteryPercentage"
         static let h264Devices = "h264Devices"
     }
 
@@ -52,6 +53,7 @@ final class Settings {
             Key.touchEnabled: true,
             Key.clipboardSyncEnabled: true,
             Key.systemAudioEnabled: false,
+            Key.showIPadBatteryPercentage: false,
             Key.quality: 0.52,
             Key.autoQuality: true,
             Key.scale: 1.0,
@@ -156,6 +158,11 @@ final class Settings {
     var systemAudioEnabled: Bool {
         get { read { defaults.bool(forKey: Key.systemAudioEnabled) } }
         set { write { defaults.set(newValue, forKey: Key.systemAudioEnabled) } }
+    }
+
+    var showIPadBatteryPercentage: Bool {
+        get { read { defaults.bool(forKey: Key.showIPadBatteryPercentage) } }
+        set { write { defaults.set(newValue, forKey: Key.showIPadBatteryPercentage) } }
     }
 
     func h264Key(for id: String) -> String? {

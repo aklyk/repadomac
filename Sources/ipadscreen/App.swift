@@ -138,9 +138,81 @@ private struct MenuBarIcon: View {
     @ObservedObject var state: AppState
 
     var body: some View {
-        Image(systemName: state.isRunning
-              ? "rectangle.on.rectangle.fill"
-              : "rectangle.on.rectangle")
+        if let battery = state.iPadBattery {
+            IPadBatteryMenuIcon(battery: battery, showsPercentage: state.showIPadBatteryPercentage)
+                .equatable()
+        } else {
+            Image(systemName: state.isRunning
+                  ? "rectangle.on.rectangle.fill"
+                  : "rectangle.on.rectangle")
+        }
+    }
+}
+
+private struct IPadBatteryMenuIcon: View, Equatable {
+    let battery: IPadBatteryStatus
+    let showsPercentage: Bool
+
+    private var batterySymbol: String {
+        "battery.\((battery.percentage + 12) / 25 * 25)percent"
+    }
+
+    var body: some View {
+        Group {
+            if let image = statusImage() {
+                Image(nsImage: image)
+            } else {
+                Image(systemName: batterySymbol)
+            }
+        }
+        .accessibilityLabel(battery.onExternalPower
+            ? "iPad battery \(battery.percentage) percent, connected to power"
+            : "iPad battery \(battery.percentage) percent")
+    }
+
+    private func statusImage() -> NSImage? {
+        // A MenuBarExtra uses the first image from its label. Draw the
+        // complete label into one template image for light and dark menus.
+        let tabletStyle = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+        let batteryStyle = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        guard let tablet = NSImage(systemSymbolName: "ipad.gen1", accessibilityDescription: nil)?
+                .withSymbolConfiguration(tabletStyle),
+              let gauge = NSImage(systemSymbolName: batterySymbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(batteryStyle) else { return nil }
+        let bolt = battery.onExternalPower
+            ? NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 9, weight: .regular))
+            : nil
+        let caption = showsPercentage ? NSAttributedString(string: "\(battery.percentage)%", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular),
+            .foregroundColor: NSColor.black
+        ]) : nil
+        let captionSize = caption?.size() ?? .zero
+        let spacing: CGFloat = 4
+        let labelWidth = tablet.size.width + spacing + gauge.size.width
+            + (caption == nil ? 0 : captionSize.width + spacing)
+            + (bolt.map { $0.size.width + 2 } ?? 0)
+        let labelHeight = max(tablet.size.height, gauge.size.height, captionSize.height, bolt?.size.height ?? 0)
+        let size = NSSize(width: ceil(labelWidth), height: ceil(labelHeight))
+
+        let image = NSImage(size: size, flipped: false) { rect in
+            tablet.draw(at: CGPoint(x: 0, y: (rect.height - tablet.size.height) / 2),
+                        from: .zero, operation: .sourceOver, fraction: 1)
+            var x = tablet.size.width + spacing
+            if let caption {
+                caption.draw(at: CGPoint(x: x, y: (rect.height - captionSize.height) / 2))
+                x += captionSize.width + spacing
+            }
+            gauge.draw(at: CGPoint(x: x, y: (rect.height - gauge.size.height) / 2),
+                       from: .zero, operation: .sourceOver, fraction: 1)
+            if let bolt {
+                bolt.draw(at: CGPoint(x: x + gauge.size.width + 2, y: (rect.height - bolt.size.height) / 2),
+                          from: .zero, operation: .sourceOver, fraction: 1)
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 }
 
@@ -208,6 +280,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// menu bar.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        state.refreshAccessibilityPermission()
     }
 
     /// Brings the window back when the Dock icon is clicked.

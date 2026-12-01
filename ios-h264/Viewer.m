@@ -33,7 +33,10 @@ typedef struct {
     CGRect region;
 } Picture;
 enum { RemoteControlVersion = 1, MaxClipboardBytes = 128 * 1024, MaxKeyboardBytes = 4096 };
-enum { ScrollPhases = 1 << 1, SharpRegionZoom = 1 << 2 };
+enum {
+    ScrollPhases = 1 << 1, SharpRegionZoom = 1 << 2,
+    BatteryReporting = 1 << 3, BatteryPowerReporting = 1 << 4
+};
 typedef NS_ENUM(uint8_t, IPSScrollPhase) {
     IPSScrollUnphased = 0, IPSScrollBegan = 1, IPSScrollChanged = 2, IPSScrollEnded = 4, IPSScrollCancelled = 8
 };
@@ -196,6 +199,8 @@ static int dialWiFi(NSString *host) {
     BOOL _hasShownVideo;
     StreamAudio *_audio;
     IPSBrightnessSync *_brightness;
+    uint8_t _batteryFeatures;
+    NSInteger _lastBatteryReport;
     BOOL _systemAudioEnabled;
     uint8_t _displayFlags;
     uint32_t _displayPresented, _displayToPresent;
@@ -340,6 +345,10 @@ static int dialWiFi(NSString *host) {
         name:AVAudioSessionInterruptionNotification object:[AVAudioSession sharedInstance]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(pasteboardChanged:)
         name:UIPasteboardChangedNotification object:[UIPasteboard generalPasteboard]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(batteryLevelChanged:)
+        name:UIDeviceBatteryLevelDidChangeNotification object:[UIDevice currentDevice]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(batteryLevelChanged:)
+        name:UIDeviceBatteryStateDidChangeNotification object:[UIDevice currentDevice]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardFrameChanged:)
         name:UIKeyboardWillChangeFrameNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardFrameChanged:)
@@ -381,6 +390,7 @@ static int dialWiFi(NSString *host) {
     [_brightness setForeground:YES];
     [self sendBrightnessSubscription];
     [self updateBrightnessSettings];
+    [self batteryLevelChanged:nil];
 }
 
 - (void)audioInterrupted:(NSNotification *)note {
@@ -527,6 +537,7 @@ static int dialWiFi(NSString *host) {
         }
         _focusRequest++;
         _remoteControls = NO;
+        [self setBatteryFeatures:0];
         _clipboardEnabled = NO;
         [self resetAudioControl];
         [self resetDisplayControl];
@@ -552,6 +563,7 @@ static int dialWiFi(NSString *host) {
             if (_hasShownVideo) _label.text = @"Waiting for the Mac stream to resume…";
             _label.hidden = NO;
             _remoteControls = NO;
+            [self setBatteryFeatures:0];
             _clipboardEnabled = NO;
             [self resetAudioControl];
             [self resetDisplayControl];
@@ -933,6 +945,7 @@ static int dialWiFi(NSString *host) {
         _remoteControls = YES;
         if (firstControls) [self sendBrightnessSubscription];
         uint8_t flags = ((const uint8_t *)data.bytes)[1];
+        [self setBatteryFeatures:flags & (BatteryReporting | BatteryPowerReporting)];
         _clipboardEnabled = (flags & 1) != 0;
         _supportsScrollPhases = (flags & ScrollPhases) != 0;
         _supportsSharpZoom = (flags & SharpRegionZoom) != 0;
@@ -1027,6 +1040,35 @@ static int dialWiFi(NSString *host) {
     NSString *text = pasteboard.string;
     if (!text || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > MaxClipboardBytes) return;
     [self enqueue:'p' data:[text dataUsingEncoding:NSUTF8StringEncoding]];
+}
+
+- (void)setBatteryFeatures:(uint8_t)features {
+    BOOL enabled = (features & BatteryReporting) != 0;
+    if (!enabled) features = 0;
+    if (_batteryFeatures == features) return;
+    _batteryFeatures = features;
+    _lastBatteryReport = -1;
+    [UIDevice currentDevice].batteryMonitoringEnabled = enabled;
+    if (enabled) [self batteryLevelChanged:nil];
+}
+
+- (void)batteryLevelChanged:(NSNotification *)notification {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self batteryLevelChanged:nil]; });
+        return;
+    }
+    if (!_batteryFeatures) return;
+    UIDevice *device = [UIDevice currentDevice];
+    float level = device.batteryLevel;
+    uint8_t value = level >= 0 && level <= 1 ? (uint8_t)lroundf(level * 100) : UINT8_MAX;
+    UIDeviceBatteryState state = device.batteryState;
+    if (value != UINT8_MAX && (_batteryFeatures & BatteryPowerReporting) &&
+        (state == UIDeviceBatteryStateCharging || state == UIDeviceBatteryStateFull)) {
+        value |= 0x80;
+    }
+    if (_lastBatteryReport == value) return;
+    _lastBatteryReport = value;
+    [self enqueue:'j' data:[NSData dataWithBytes:&value length:sizeof(value)]];
 }
 
 - (CGRect)fallbackField {
@@ -1212,6 +1254,7 @@ static int dialWiFi(NSString *host) {
             [self setRemoteKeysVisible:NO];
             _clipboardEnabled = _clipboardTracked = NO;
             _remoteControls = NO;
+            [self setBatteryFeatures:0];
             [self resetAudioControl];
             [self resetDisplayControl];
             [_socketLock lock];

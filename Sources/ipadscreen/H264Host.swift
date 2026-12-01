@@ -122,6 +122,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var linkFPS: Int { transportInUse == .wifi ? wifiFPS : targetFPS }
 
     var onLink: ((AppState.Connection?) -> Void)?
+    var onBatteryStatus: ((IPadBatteryStatus?) -> Void)?
     var onModeRequest: ((Bool) -> Void)?
     var onSystemAudioChanged: ((Bool) -> Void)?
     var onDisplayRequest: ((RemoteDisplaySource) -> Void)?
@@ -734,6 +735,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         let enabled = remoteControls && Settings.shared.clipboardSyncEnabled
         if remoteControls {
             let flags = RemoteControlRecord.scrollPhasesFlag | RemoteControlRecord.regionZoomFlag |
+                RemoteControlRecord.batteryLevelFlag | RemoteControlRecord.batteryPowerFlag |
                 (enabled ? RemoteControlRecord.clipboardFlag : 0)
             transport.send(RemoteControlRecord.capabilities, Data([RemoteControlRecord.version, flags]))
         }
@@ -854,6 +856,17 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         guard remoteControls else { return }
+        if type == RemoteControlRecord.batteryLevel {
+            guard data.count == 1, let value = data.first else { return }
+            if value == UInt8.max {
+                onBatteryStatus?(nil)
+            } else {
+                let percentage = Int(value & 0x7f)
+                guard percentage <= 100 else { return }
+                onBatteryStatus?(IPadBatteryStatus(percentage: percentage, onExternalPower: value & 0x80 != 0))
+            }
+            return
+        }
         if type == RemoteControlRecord.regionZoom {
             guard !inputBlocked else { return }
             if data.isEmpty {

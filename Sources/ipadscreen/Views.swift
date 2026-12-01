@@ -1,5 +1,4 @@
 import SwiftUI
-import ApplicationServices
 
 // MARK: - Menu bar panel
 
@@ -10,6 +9,8 @@ struct MenuBarPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            batteryControl
+            Divider()
             header
             Divider()
             AlertBanner(state: state)
@@ -20,6 +21,26 @@ struct MenuBarPanel: View {
             footer
         }
         .frame(width: 320)
+        .onAppear { state.refreshAccessibilityPermission() }
+    }
+
+    private var batteryControl: some View {
+        Toggle(isOn: $state.showIPadBatteryPercentage) {
+            HStack {
+                Text("Show iPad Battery Percentage")
+                Spacer()
+                if let percentage = state.iPadBattery?.percentage {
+                    Text("\(percentage)%")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .font(.system(size: 12))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
     private var header: some View {
@@ -192,40 +213,60 @@ struct MainWindow: View {
 
 // MARK: - Shared components
 
-/// A prominent warning for problems that stop streaming, such as a missing
-/// virtual display. The small status badge alone was easy to miss.
+/// Shows problems that need attention above the streaming controls.
 struct AlertBanner: View {
     @ObservedObject var state: AppState
 
     var body: some View {
         if !state.statusText.isEmpty {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(state.statusText)
-                        .font(.system(size: 12, weight: .medium))
-                        .fixedSize(horizontal: false, vertical: true)
-                    if state.statusText.contains("virtual display") {
-                        Text("Checking again automatically…")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                    if !state.isRunning {
-                        Button("Try again") { state.onStartStop?(true) }
-                            .controlSize(.small)
+            warning {
+                Text(state.statusText)
+                    .font(.system(size: 12, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                if state.statusText.contains("virtual display") {
+                    Text("Checking again automatically…")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                if !state.isRunning {
+                    Button("Try again") { state.onStartStop?(true) }
+                        .controlSize(.small)
+                }
+            }
+        }
+        if state.codec == .h264 && state.touchEnabled && !state.accessibilityAllowed {
+            warning {
+                Text("macOS is blocking touch input from iPad")
+                    .font(.system(size: 12, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("If RePadoMac is already listed in Accessibility, select it and click **−** to remove the old entry. Then click **+**, add RePadoMac from Applications, and turn access on.")
+                    .font(.system(size: 11))
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Open Accessibility Settings…") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                        NSWorkspace.shared.open(url)
                     }
                 }
-                Spacer(minLength: 0)
+                .controlSize(.small)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.5)))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
         }
+    }
+
+    private func warning<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6, content: content)
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.5)))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 }
 
@@ -327,13 +368,6 @@ struct TouchControl: View {
                         state.onSystemAudioChanged?($0)
                     }))
                     .font(.system(size: 11))
-            }
-            if state.touchEnabled && !AXIsProcessTrusted() {
-                Button("Allow Accessibility…") {
-                    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
-                    _ = AXIsProcessTrustedWithOptions(options)
-                }
-                .controlSize(.small)
             }
         }
     }

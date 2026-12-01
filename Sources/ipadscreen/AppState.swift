@@ -1,6 +1,12 @@
 import Foundation
 import SwiftUI
 import ScreenCaptureKit
+import ApplicationServices
+
+struct IPadBatteryStatus: Equatable {
+    let percentage: Int
+    let onExternalPower: Bool
+}
 
 /// Live state observed by the UI.
 ///
@@ -19,6 +25,8 @@ final class AppState: ObservableObject {
     @Published var isRunning = false
     @Published var clientCount = 0
     @Published var connection: Connection = .wifi
+    @Published var iPadBattery: IPadBatteryStatus?
+    @Published private(set) var accessibilityAllowed = AXIsProcessTrusted()
     /// Why something is wrong, if anything; empty when all is well.
     @Published var statusText = ""
 
@@ -70,6 +78,9 @@ final class AppState: ObservableObject {
         didSet { Settings.shared.clipboardSyncEnabled = clipboardSyncEnabled; onClipboardSyncChanged?() }
     }
     @Published var systemAudioEnabled = Settings.shared.systemAudioEnabled
+    @Published var showIPadBatteryPercentage = Settings.shared.showIPadBatteryPercentage {
+        didSet { Settings.shared.showIPadBatteryPercentage = showIPadBatteryPercentage }
+    }
     @Published var autoQuality: Bool {
         didSet { Settings.shared.autoQuality = autoQuality; onSettingsChanged?() }
     }
@@ -89,6 +100,11 @@ final class AppState: ObservableObject {
         selectedDisplayID = id
         Settings.shared.displayID = id
         onDisplayChanged?()
+    }
+
+    func refreshAccessibilityPermission() {
+        let allowed = AXIsProcessTrusted()
+        if accessibilityAllowed != allowed { accessibilityAllowed = allowed }
     }
 
     struct DisplayInfo: Identifiable, Hashable {

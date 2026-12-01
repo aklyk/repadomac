@@ -251,11 +251,19 @@ final class Engine {
                             usbPreferred: settings.useUSB, touchEnabled: settings.touchEnabled, device: usbDevice)
         h264 = host
         host.onLink = { [weak self, weak host] link in
-            Task { @MainActor in
+            DispatchQueue.main.async {
                 guard let self, let host, self.h264 === host else { return }
                 self.state?.clientCount = link == nil ? 0 : 1
+                self.state?.iPadBattery = nil
                 if let link { self.state?.connection = link }
                 self.state?.h264Paired = Settings.shared.hasH264Pairing
+            }
+        }
+        host.onBatteryStatus = { [weak self, weak host] battery in
+            DispatchQueue.main.async {
+                guard let self, let host, self.h264 === host,
+                      let state = self.state, state.iPadBattery != battery else { return }
+                state.iPadBattery = battery
             }
         }
         host.onModeRequest = { [weak self, weak host] preferred in
@@ -301,6 +309,7 @@ final class Engine {
             try checkCaptureMayStart()
         } catch {
             h264 = nil
+            state?.iPadBattery = nil
             await host.stop()
             throw error
         }
@@ -389,6 +398,7 @@ final class Engine {
         defer { transitioning = false }
         if let host = h264 {
             h264 = nil
+            state?.iPadBattery = nil
             await host.stop()
         }
 

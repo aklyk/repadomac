@@ -25,6 +25,10 @@ from across the room.
   mode, with an optional calibration to match how the panels look.
 - **Share text between devices.** Clipboard sync works in both directions and
   can be turned off in the Mac app.
+- **See iPad battery status in the Mac menu bar.** The tablet icon shows the
+  battery level and a lightning bolt when connected to power. Click the icon
+  and turn on **Show iPad Battery Percentage** to display the number. The
+  percentage is off by default.
 
 [Screenshots](#screenshots) · [Build and install](#build-and-install) · [First connection](#first-connection) · [Controls](#controls) · [Region Zoom](#region-zoom) · [System audio](#system-audio) · [Brightness](#brightness)
 
@@ -79,6 +83,11 @@ Omit `--native` for a universal Intel and Apple Silicon build. Open
 Privacy & Security if macOS prompts, then grant the permissions above.
 When upgrading from 0.4.0, quit the old `iPadScreen H.264.app` and move it out
 of Applications before copying the new bundle.
+
+If macOS blocks touch input after an update, click **Open Accessibility
+Settings…** in the RePadoMac window or menu bar panel. In Accessibility,
+select the existing RePadoMac entry and remove it with **−**. Then use **+**
+to add RePadoMac from **Applications** and turn access on.
 
 ### iPad app
 

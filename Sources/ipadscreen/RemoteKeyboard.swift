@@ -12,12 +12,15 @@ enum RemoteControlRecord {
     static let display: UInt8 = 0x64       // d
     static let audioSetting: UInt8 = 0x61  // a
     static let brightness: UInt8 = 0x6c    // l
+    static let batteryLevel: UInt8 = 0x6a  // j
     static let scroll: UInt8 = 0x57        // W
     static let regionZoom: UInt8 = 0x7a     // z
     static let version: UInt8 = 1
     static let clipboardFlag: UInt8 = 1 << 0
     static let scrollPhasesFlag: UInt8 = 1 << 1
     static let regionZoomFlag: UInt8 = 1 << 2
+    static let batteryLevelFlag: UInt8 = 1 << 3
+    static let batteryPowerFlag: UInt8 = 1 << 4
     static let maxClipboardBytes = 128 * 1024
 }
 
