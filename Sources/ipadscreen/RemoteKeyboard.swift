@@ -10,6 +10,7 @@ enum RemoteControlRecord {
     static let gesture: UInt8 = 0x67       // g
     static let clipboard: UInt8 = 0x70     // p
     static let display: UInt8 = 0x64       // d
+    static let displayList: UInt8 = 0x44   // D
     static let audioSetting: UInt8 = 0x61  // a
     static let brightness: UInt8 = 0x6c    // l
     static let batteryLevel: UInt8 = 0x6a  // j
@@ -21,12 +22,27 @@ enum RemoteControlRecord {
     static let regionZoomFlag: UInt8 = 1 << 2
     static let batteryLevelFlag: UInt8 = 1 << 3
     static let batteryPowerFlag: UInt8 = 1 << 4
+    static let displayListFlag: UInt8 = 1 << 5
+    static let maxDisplayListBytes = 16 * 1024
     static let maxClipboardBytes = 128 * 1024
 }
 
-enum RemoteDisplaySource: UInt8 {
-    case virtual = 0
-    case builtIn = 1
+enum RemoteDisplaySource {
+    case virtual
+    case builtIn
+    case id(UInt32)
+}
+
+struct RemoteDisplayOption: Encodable, Equatable {
+    let id: UInt32
+    let name: String
+    let isVirtual: Bool
+}
+
+struct RemoteDisplayList: Encodable, Equatable {
+    let selected: UInt32
+    let lastPhysical: UInt32
+    let displays: [RemoteDisplayOption]
 }
 
 final class RemoteKeyboard {

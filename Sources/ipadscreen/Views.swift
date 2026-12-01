@@ -223,11 +223,6 @@ struct AlertBanner: View {
                 Text(state.statusText)
                     .font(.system(size: 12, weight: .medium))
                     .fixedSize(horizontal: false, vertical: true)
-                if state.statusText.contains("virtual display") {
-                    Text("Checking again automatically…")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
                 if !state.isRunning {
                     Button("Try again") { state.onStartStop?(true) }
                         .controlSize(.small)
@@ -432,18 +427,31 @@ struct ConnectionPicker: View {
 struct DisplayPicker: View {
     @ObservedObject var state: AppState
 
+    private var setupGuide: URL {
+        Bundle.main.url(forResource: "Extend-your-desktop", withExtension: "pdf")
+            ?? URL(fileURLWithPath: "assets/repadomac/Extend-your-desktop.pdf")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Mirrored display")
+            Text("Display source")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
-            Picker("", selection: Binding(get: { state.selectedDisplayID }, set: { state.chooseDisplay($0) })) {
+            Picker("Display source", selection: Binding(get: { state.selectedDisplayID }, set: { state.chooseDisplay($0) })) {
                 ForEach(state.availableDisplays) { display in
                     Text(display.label).tag(display.id)
                 }
             }
             .labelsHidden()
+
+            if !state.availableDisplays.contains(where: \.isVirtual) {
+                Button("Add a virtual display…") {
+                    NSWorkspace.shared.open(setupGuide)
+                }
+                .controlSize(.small)
+                .help("Open the BetterDisplay setup guide")
+            }
         }
     }
 }

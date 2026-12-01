@@ -11,6 +11,7 @@ typedef NS_ENUM(NSUInteger, IPSRemoteMenuAction) {
 
 @protocol IPSRemoteOverlayDelegate <NSObject>
 - (void)remoteMenuSelected:(IPSRemoteMenuAction)action;
+- (void)remoteDisplaySelected:(uint32_t)identifier;
 - (void)remoteKeyboardInserted:(NSString *)text;
 - (void)remoteKeyPressed:(uint8_t)key;
 - (void)remoteRegionSelected:(CGRect)rect;
@@ -44,6 +45,8 @@ enum {
 @property (nonatomic) BOOL disconnected;
 @property (nonatomic) BOOL offersDisplaySwitch;
 @property (nonatomic) BOOL showingMacBook;
+@property (nonatomic, copy) NSString *displayTitle;
+@property (nonatomic, copy) NSArray *displayChoices;
 @property (nonatomic) BOOL regionZoomed;
 @property (nonatomic) CGFloat keyboardTop;
 @end

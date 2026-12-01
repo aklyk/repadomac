@@ -286,6 +286,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.refreshAccessibilityPermission()
     }
 
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        Task { await engine.refreshDisplayList() }
+    }
+
     /// Brings the window back when the Dock icon is clicked.
     ///
     /// A closed SwiftUI window doesn't stay in `NSApp.windows`, so looking

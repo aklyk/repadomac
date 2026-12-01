@@ -10,8 +10,9 @@ from across the room.
 - **Automatic Wi-Fi fallback.** Pair once over USB. Unplugging the cable switches
   to encrypted Wi-Fi and applies its own FPS limit and bitrate. Plugging it back
   in returns to USB.
-- **Switch screens from the iPad.** A swipe from either side opens the radial
-  menu. Choose **MacBook** or **Virtual** to change sources in the same connection.
+- **Mirror or extend your desktop.** RePadoMac mirrors the main Mac screen when
+  you're setting up with one screen. Add a virtual display for an extended
+  desktop, or switch between connected screens from the iPad.
 - **Zoom into a region.** Choose the magnifying glass and drag a rectangle on the
   iPad. Touch continues to control the corresponding part of the Mac display.
 - **Adjust two-finger scrolling.** Set scroll sensitivity and optional
@@ -35,6 +36,10 @@ from across the room.
 ## Screenshots
 
 ![An iPad mini used as a second display beside a MacBook Pro](assets/repadomac/screenshots/repadomac-setup.png)
+
+| Mac window | Menu bar panel |
+| --- | --- |
+| <img src="assets/repadomac/screenshots/repadomac-mac-window.png" width="640" alt="RePadoMac Mac window with the built-in display selected and the Add a virtual display button"> | <img src="assets/repadomac/screenshots/repadomac-menu-bar.png" width="250" alt="RePadoMac menu bar panel with the iPad battery and virtual display selected"> |
 
 ## Measured performance
 
@@ -60,8 +65,8 @@ Static content produces fewer frames.
 - Screen Recording permission on the Mac for capture, plus Accessibility
   permission for touch, gestures and keyboard control.
 - A USB data cable and `iproxy` from Homebrew's `libusbmuxd` formula.
-- A virtual display app such as BetterDisplay for an extended desktop.
-  [BetterDisplay](https://betterdisplay.pro/)
+- For an extended desktop, a virtual display app such as
+  [BetterDisplay](https://betterdisplay.pro/).
 
 ## Build and install
 
@@ -105,13 +110,15 @@ needs refreshing, run `su mobile -c /usr/bin/uicache` on the iPad. Open
 
 ## First connection
 
-1. In BetterDisplay, connect a **1024×768, 60 Hz** virtual display and set it to
-   **Extended display** in macOS Displays settings.
-2. In the Mac app, select **H.264**, **USB first** and the virtual screen under
-   **Mirrored display**. Start streaming.
-3. Open the iPad app and connect the cable. The Mac shows **Wi-Fi paired**
+1. In the Mac app, select **H.264** and **USB first**. Start streaming.
+2. Open the iPad app and connect the cable. The Mac shows **Wi-Fi paired**
    after the first USB pairing. Both devices need to be on a network that
    lets them reach each other for wireless streaming.
+
+On the first connection, RePadoMac uses an available virtual display or mirrors
+the main Mac screen. Choose a different screen under **Display source**.
+When no virtual display is available, **Add a virtual display…** opens the
+[BetterDisplay setup guide](assets/repadomac/Extend-your-desktop.pdf).
 
 Select **Wi-Fi** to stay wireless while the cable is connected. If Bonjour
 doesn't find the Mac, enter its IP address in the iPad settings.
@@ -127,6 +134,12 @@ Swipe inward from the left or right edge, slide to a menu sector, and release.
 Return to the centre before releasing to cancel. Both edges offer the same
 controls for screen selection, Region Zoom, keyboard, extra keys, settings and
 disconnecting or reconnecting.
+
+With a MacBook and one virtual display, the display sector switches directly
+to the other screen. With two physical screens, keep moving past **Displays**
+and release over the screen you want. Release on **Displays** to return to the
+last physical screen you selected. The main screen is the default for this
+shortcut. An extended display, when available, appears on the same arc.
 
 | Gesture | Mac action |
 | --- | --- |

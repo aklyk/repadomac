@@ -32,10 +32,11 @@ typedef struct {
     BOOL timed;
     CGRect region;
 } Picture;
-enum { RemoteControlVersion = 1, MaxClipboardBytes = 128 * 1024, MaxKeyboardBytes = 4096 };
+enum { RemoteControlVersion = 1, MaxClipboardBytes = 128 * 1024, MaxKeyboardBytes = 4096,
+       MaxDisplayListBytes = 16 * 1024 };
 enum {
     ScrollPhases = 1 << 1, SharpRegionZoom = 1 << 2,
-    BatteryReporting = 1 << 3, BatteryPowerReporting = 1 << 4
+    BatteryReporting = 1 << 3, BatteryPowerReporting = 1 << 4, DisplayListReporting = 1 << 5
 };
 typedef NS_ENUM(uint8_t, IPSScrollPhase) {
     IPSScrollUnphased = 0, IPSScrollBegan = 1, IPSScrollChanged = 2, IPSScrollEnded = 4, IPSScrollCancelled = 8
@@ -203,6 +204,8 @@ static int dialWiFi(NSString *host) {
     NSInteger _lastBatteryReport;
     BOOL _systemAudioEnabled;
     uint8_t _displayFlags;
+    NSArray *_displayOptions;
+    uint32_t _activeDisplayID, _lastPhysicalDisplayID;
     uint32_t _displayPresented, _displayToPresent;
     unsigned _displayPresentationEpoch;
     BOOL _clipboardTracked, _applyingClipboard;
@@ -728,6 +731,7 @@ static int dialWiFi(NSString *host) {
                 continue;
             }
             if ((kind == 'c' && size == 2 && bytes[0] == RemoteControlVersion) ||
+                (kind == 'D' && size && size <= MaxDisplayListBytes) ||
                 (kind == 'l' && size == 3 && (bytes[0] & 0x7f) <= 2) ||
                 (kind == 'f' && (size == 4 || size == 5 || (size == 9 && bytes[4] == 3) || size == 13)) ||
                 (kind == 'p' && size <= MaxClipboardBytes)) {
@@ -946,6 +950,7 @@ static int dialWiFi(NSString *host) {
         if (firstControls) [self sendBrightnessSubscription];
         uint8_t flags = ((const uint8_t *)data.bytes)[1];
         [self setBatteryFeatures:flags & (BatteryReporting | BatteryPowerReporting)];
+        if (firstControls && (flags & DisplayListReporting)) [self enqueue:'D' data:[NSData data]];
         _clipboardEnabled = (flags & 1) != 0;
         _supportsScrollPhases = (flags & ScrollPhases) != 0;
         _supportsSharpZoom = (flags & SharpRegionZoom) != 0;
@@ -963,6 +968,8 @@ static int dialWiFi(NSString *host) {
         const uint8_t *bytes = data.bytes;
         [_brightness receiveMode:bytes[0] & 0x7f level:read16(bytes + 1) snapshot:(bytes[0] & 0x80) != 0];
         [self updateBrightnessSettings];
+    } else if (kind == 'D') {
+        [self applyDisplayList:data];
     } else if (kind == 'd') {
         const uint8_t *bytes = data.bytes;
         uint32_t marker = read32(bytes + 1);
@@ -1002,6 +1009,9 @@ static int dialWiFi(NSString *host) {
     [self updateBrightnessSettings];
     _waitingForDisplay = NO;
     _displayFlags = 0;
+    [_displayOptions release];
+    _displayOptions = nil;
+    _activeDisplayID = _lastPhysicalDisplayID = 0;
     _displayPresented = 0;
     _hasTap = _hasManualPointer = NO;
     _field = CGRectNull;
@@ -1009,10 +1019,98 @@ static int dialWiFi(NSString *host) {
     [self updateDisplayMenu];
 }
 
+- (void)applyDisplayList:(NSData *)data {
+    id decoded = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![decoded isKindOfClass:[NSDictionary class]]) return;
+    NSArray *options = [decoded objectForKey:@"displays"];
+    NSNumber *selected = [decoded objectForKey:@"selected"];
+    NSNumber *lastPhysical = [decoded objectForKey:@"lastPhysical"];
+    if (![options isKindOfClass:[NSArray class]] || ![selected isKindOfClass:[NSNumber class]] ||
+        ![lastPhysical isKindOfClass:[NSNumber class]] || selected.unsignedLongLongValue > UINT32_MAX ||
+        lastPhysical.unsignedLongLongValue > UINT32_MAX) return;
+    NSMutableSet *identifiers = [NSMutableSet set];
+    NSUInteger virtualCount = 0;
+    for (id option in options) {
+        if (![option isKindOfClass:[NSDictionary class]]) return;
+        NSNumber *identifier = [option objectForKey:@"id"];
+        NSString *name = [option objectForKey:@"name"];
+        NSNumber *isVirtual = [option objectForKey:@"isVirtual"];
+        if (![identifier isKindOfClass:[NSNumber class]] || !identifier.unsignedLongLongValue ||
+            identifier.unsignedLongLongValue > UINT32_MAX || [identifiers containsObject:identifier] ||
+            ![name isKindOfClass:[NSString class]] || ![isVirtual isKindOfClass:[NSNumber class]]) return;
+        [identifiers addObject:identifier];
+        if (isVirtual.boolValue) virtualCount++;
+    }
+
+    NSMutableArray *choices = [NSMutableArray arrayWithCapacity:options.count];
+    for (NSDictionary *option in options) {
+        if (virtualCount == 1 && [[option objectForKey:@"isVirtual"] boolValue]) {
+            NSMutableDictionary *named = [NSMutableDictionary dictionaryWithDictionary:option];
+            [named setObject:@"Extended display" forKey:@"name"];
+            [choices addObject:named];
+        } else {
+            [choices addObject:option];
+        }
+    }
+    [_displayOptions release];
+    _displayOptions = [choices copy];
+    _activeDisplayID = selected.unsignedIntValue;
+    _lastPhysicalDisplayID = lastPhysical.unsignedIntValue;
+    [self updateDisplayMenu];
+}
+
+- (NSDictionary *)alternateDisplay {
+    for (NSDictionary *choice in _displayOptions) {
+        if ([[choice objectForKey:@"id"] unsignedIntValue] != _activeDisplayID) return choice;
+    }
+    return nil;
+}
+
 - (void)updateDisplayMenu {
     _wheel.showingMacBook = (_displayFlags & DisplayShowingBuiltIn) != 0;
+    if (_displayOptions) {
+        NSUInteger physicalCount = 0;
+        for (NSDictionary *choice in _displayOptions) {
+            if (![[choice objectForKey:@"isVirtual"] boolValue]) physicalCount++;
+        }
+        BOOL expand = physicalCount > 1 || _displayOptions.count > 2;
+        NSDictionary *alternative = [self alternateDisplay];
+        _wheel.offersDisplaySwitch = !_waitingForDisplay && _displayOptions.count > 1 && alternative != nil;
+        _wheel.displayChoices = _wheel.offersDisplaySwitch && expand ? _displayOptions : nil;
+        if (expand) _wheel.displayTitle = @"Displays";
+        else if ([[alternative objectForKey:@"isVirtual"] boolValue]) _wheel.displayTitle = @"Virtual";
+        else if (_displayFlags & DisplayBuiltInAvailable) _wheel.displayTitle = @"MacBook";
+        else _wheel.displayTitle = [alternative objectForKey:@"name"];
+        return;
+    }
+    _wheel.displayChoices = nil;
+    _wheel.displayTitle = nil;
     uint8_t alternative = _wheel.showingMacBook ? DisplayVirtualAvailable : DisplayBuiltInAvailable;
     _wheel.offersDisplaySwitch = !_waitingForDisplay && (_displayFlags & alternative) != 0;
+}
+
+- (void)requestDisplaySwitch:(uint8_t)kind data:(NSData *)data {
+    if (_waitingForDisplay) return;
+    [self resetRegionZoom];
+    [self hideRemoteKeyboard];
+    [self setRemoteKeysVisible:NO];
+    _waitingForDisplay = YES;
+    [_brightness setDisplayReady:NO];
+    _hasTap = _hasManualPointer = NO;
+    _field = CGRectNull;
+    [self updateDisplayMenu];
+    [self enqueue:kind data:data];
+}
+
+- (void)remoteDisplaySelected:(uint32_t)identifier {
+    if (!_wheel.offersDisplaySwitch || !identifier || identifier == _activeDisplayID) return;
+    for (NSDictionary *choice in _displayOptions) {
+        if ([[choice objectForKey:@"id"] unsignedIntValue] == identifier) {
+            uint32_t target = htonl(identifier);
+            [self requestDisplaySwitch:'D' data:[NSData dataWithBytes:&target length:sizeof(target)]];
+            return;
+        }
+    }
 }
 
 - (void)displayedSource:(uint32_t)marker epoch:(unsigned)epoch {
@@ -1233,16 +1331,14 @@ static int dialWiFi(NSString *host) {
             break;
         case IPSRemoteMenuDisplay: {
             if (!_wheel.offersDisplaySwitch) break;
+            if (_displayOptions) {
+                uint32_t target = _wheel.displayChoices.count ? _lastPhysicalDisplayID :
+                    [[[self alternateDisplay] objectForKey:@"id"] unsignedIntValue];
+                [self remoteDisplaySelected:target];
+                break;
+            }
             uint8_t target = _wheel.showingMacBook ? 0 : 1;
-            [self resetRegionZoom];
-            [self hideRemoteKeyboard];
-            [self setRemoteKeysVisible:NO];
-            _waitingForDisplay = YES;
-            [_brightness setDisplayReady:NO];
-            _hasTap = _hasManualPointer = NO;
-            _field = CGRectNull;
-            [self updateDisplayMenu];
-            [self enqueue:'d' data:[NSData dataWithBytes:&target length:1]];
+            [self requestDisplaySwitch:'d' data:[NSData dataWithBytes:&target length:1]];
             break;
         }
         case IPSRemoteMenuDisconnect:

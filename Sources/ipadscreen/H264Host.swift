@@ -90,6 +90,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var wantsAudio: Bool { extendedControls && systemAudioEnabled }
     private var virtualDisplayID: CGDirectDisplayID?
     private var displayControls = false
+    private var displayListSubscribed = false
+    private var displayOptions: [RemoteDisplayOption] = []
+    private var lastPhysicalDisplayID: UInt32 = 0
+    private var publishedDisplayList: RemoteDisplayList?
     private var changingDisplay = false
     private var displayRevision: UInt32 = 0
     private var displayToPresent: UInt32 = 0
@@ -192,6 +196,23 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         try? await oldCapture?.stopCapture()
     }
 
+    func updateDisplayOptions(_ options: [RemoteDisplayOption], lastPhysical: UInt32) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.displayOptions = options
+            let current = self.source.display.displayID
+            self.lastPhysicalDisplayID = options.contains(where: { $0.id == current && !$0.isVirtual })
+                ? current : lastPhysical
+            let virtual = options.filter(\.isVirtual)
+            if virtual.contains(where: { $0.id == current }) {
+                self.virtualDisplayID = current
+            } else if !virtual.contains(where: { $0.id == self.virtualDisplayID }) {
+                self.virtualDisplayID = virtual.first?.id
+            }
+            self.publishDisplayState()
+        }
+    }
+
     /// Prepare capture before retiring the old source. Transport, pairing, and
     /// clipboard state belong to the host and stay live throughout the switch.
     func switchDisplay(_ display: SCDisplay, scale: Double, virtualDisplayID: CGDirectDisplayID?) async throws -> CGSize {
@@ -239,6 +260,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                 verifyRegionFrames = false
                 retriedRegionReset = false
                 source = next
+                if displayOptions.contains(where: { $0.id == display.displayID && !$0.isVirtual }) {
+                    lastPhysicalDisplayID = display.displayID
+                }
                 mouse.useDisplay(display.displayID)
                 invalidateFocusCheck()
                 replaceEncoder(replacement, bitrate: rate, wifi: wifi)
@@ -262,7 +286,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             throw error
         }
         try? await previous?.stopCapture()
-        Log.info("H.264 source \(next.isBuiltIn ? "MacBook" : "virtual") \(next.width)×\(next.height)")
+        Log.info("H.264 display source \(display.displayID) · \(next.width)×\(next.height)")
         return next.size
     }
 
@@ -680,6 +704,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         requestedRegion = nil
         refreshCaptureConfiguration()
         displayControls = false
+        displayListSubscribed = false
+        publishedDisplayList = nil
         displayToPresent = 0
         publishedDisplayFlags = nil
         brightnessTimer?.cancel()
@@ -736,6 +762,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         if remoteControls {
             let flags = RemoteControlRecord.scrollPhasesFlag | RemoteControlRecord.regionZoomFlag |
                 RemoteControlRecord.batteryLevelFlag | RemoteControlRecord.batteryPowerFlag |
+                RemoteControlRecord.displayListFlag |
                 (enabled ? RemoteControlRecord.clipboardFlag : 0)
             transport.send(RemoteControlRecord.capabilities, Data([RemoteControlRecord.version, flags]))
         }
@@ -760,21 +787,54 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             displayToPresent = 0
             publishDisplayState(force: true)
             Log.debug("iPad displayed the selected source")
-        } else if displayControls, !inputBlocked, data.count == 1,
-                  let target = data.first.flatMap(RemoteDisplaySource.init(rawValue:)),
-                  let onDisplayRequest {
-            changingDisplay = true
-            requestedRegion = nil
-            refreshCaptureConfiguration()
-            mouse.releaseInputs()
-            invalidateFocusCheck()
-            onDisplayRequest(target)
+        } else if displayControls, data.count == 1 {
+            switch data.first {
+            case 0: requestDisplay(.virtual)
+            case 1: requestDisplay(.builtIn)
+            default: break
+            }
         }
+    }
+
+    private func handleDisplayList(_ data: Data) {
+        guard displayControls else { return }
+        if data.isEmpty {
+            displayListSubscribed = true
+            if !changingDisplay { publishDisplayList() }
+        } else if displayListSubscribed, data.count == 4, !inputBlocked {
+            let id = H264Wire.number(data)
+            guard displayOptions.contains(where: { $0.id == id }), CGDisplayIsActive(id) != 0 else {
+                publishDisplayState(force: true, failed: true)
+                return
+            }
+            requestDisplay(.id(id))
+        }
+    }
+
+    private func requestDisplay(_ target: RemoteDisplaySource) {
+        guard !inputBlocked, let onDisplayRequest else { return }
+        changingDisplay = true
+        requestedRegion = nil
+        refreshCaptureConfiguration()
+        mouse.releaseInputs()
+        invalidateFocusCheck()
+        onDisplayRequest(target)
+    }
+
+    private func publishDisplayList() {
+        guard displayListSubscribed else { return }
+        let list = RemoteDisplayList(selected: source.display.displayID,
+                                     lastPhysical: lastPhysicalDisplayID, displays: displayOptions)
+        guard list != publishedDisplayList, let payload = try? JSONEncoder().encode(list),
+              payload.count <= RemoteControlRecord.maxDisplayListBytes else { return }
+        publishedDisplayList = list
+        transport.send(RemoteControlRecord.displayList, payload)
     }
 
     private func publishDisplayState(force: Bool = false, failed: Bool = false) {
         guard displayControls, !changingDisplay else { return }
         if displayToPresent != 0 && !force { return }
+        publishDisplayList()
         var activeDisplays = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
         let foundDisplays = CGGetActiveDisplayList(UInt32(activeDisplays.count), &activeDisplays, &count) == .success
@@ -897,6 +957,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if type == RemoteControlRecord.display {
             handleDisplayControl(data)
+            return
+        }
+        if type == RemoteControlRecord.displayList {
+            handleDisplayList(data)
             return
         }
         if type == RemoteControlRecord.clipboard {

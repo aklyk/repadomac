@@ -62,6 +62,18 @@ final class Engine {
 
     private func loadDisplays() async throws {
         displays = try await ScreenCaptureEngine.availableDisplays().filter { CGDisplayIsActive($0.displayID) != 0 }
+        publishDisplayList(displays)
+    }
+
+    func refreshDisplayList() async {
+        guard state != nil, !captureSuspended, CGPreflightScreenCaptureAccess(),
+              let current = try? await ScreenCaptureEngine.availableDisplays(), !captureSuspended else { return }
+        let active = current.filter { CGDisplayIsActive($0.displayID) != 0 }
+        publishDisplayList(active)
+        if let h264 { publishRemoteDisplayList(active, to: h264) }
+    }
+
+    private func publishDisplayList(_ displays: [SCDisplay]) {
         state?.availableDisplays = displays.map { d in
             AppState.DisplayInfo(
                 id: d.displayID,
@@ -70,15 +82,10 @@ final class Engine {
                 height: d.height,
                 isVirtual: isVirtualDisplay(d))
         }
-
     }
 
-    /// Only ever picks a virtual display on its own. Falling back to the
-    /// smallest physical monitor used to mean that, with BetterDisplay not
-    /// running, a real screen could end up streamed without anyone choosing
-    /// it. A physical display is still used if the user picks it.
-    private func pickDefaultDisplay() -> SCDisplay? {
-        displays.first(where: { isVirtualDisplay($0) })
+    private func pickVirtualDisplay() -> SCDisplay? {
+        displays.first(where: isVirtualDisplay)
     }
 
     private func displayForCapture() throws -> SCDisplay {
@@ -89,7 +96,8 @@ final class Engine {
         } else if saved != 0 {
             display = displays.first { $0.displayID == saved }
         } else {
-            display = pickDefaultDisplay()
+            let mainDisplayID = CGMainDisplayID()
+            display = pickVirtualDisplay() ?? displays.first { $0.displayID == mainDisplayID }
         }
         guard let display else {
             throw saved != 0 || selectedDisplay != nil ? EngineError.selectedDisplayUnavailable : EngineError.noDisplay
@@ -98,11 +106,38 @@ final class Engine {
     }
 
     private func rememberDisplay(_ display: SCDisplay, persist: Bool = false) {
-        selectedDisplay = SelectedDisplay(display.displayID)
+        let selection = SelectedDisplay(display.displayID)
+        selectedDisplay = selection
+        if !isVirtualDisplay(display), let uuid = selection.uuid {
+            Settings.shared.lastPhysicalDisplay = CFUUIDCreateString(nil, uuid) as String
+        }
         if persist || Settings.shared.displayID != 0 {
             Settings.shared.displayID = display.displayID
         }
         state?.selectedDisplayID = display.displayID
+    }
+
+    private func publishRemoteDisplayList(_ available: [SCDisplay], to host: H264Host) {
+        let mainID = CGMainDisplayID()
+        let options = available.map { display in
+            RemoteDisplayOption(id: display.displayID, name: String(displayName(display).prefix(80)),
+                                isVirtual: isVirtualDisplay(display))
+        }.sorted { first, second in
+            if first.isVirtual != second.isVirtual { return !first.isVirtual }
+            if (first.id == mainID) != (second.id == mainID) { return first.id == mainID }
+            let order = first.name.localizedStandardCompare(second.name)
+            return order == .orderedSame ? first.id < second.id : order == .orderedAscending
+        }
+
+        let physical = options.filter { !$0.isVirtual }
+        let saved = Settings.shared.lastPhysicalDisplay
+        let previous = physical.first { option in
+            guard let saved, let uuid = CGDisplayCreateUUIDFromDisplayID(option.id)?.takeRetainedValue() else {
+                return false
+            }
+            return CFUUIDCreateString(nil, uuid) as String == saved
+        }
+        host.updateDisplayOptions(options, lastPhysical: previous?.id ?? physical.first?.id ?? 0)
     }
 
     // MARK: - Start / stop
@@ -245,11 +280,12 @@ final class Engine {
 
     private func startH264(display: SCDisplay, scale: Double) async throws {
         let settings = Settings.shared
-        let virtualDisplayID = isVirtualDisplay(display) ? display.displayID : pickDefaultDisplay()?.displayID
+        let virtualDisplayID = isVirtualDisplay(display) ? display.displayID : pickVirtualDisplay()?.displayID
         let host = H264Host(display: display, virtualDisplayID: virtualDisplayID, scale: scale,
                             fps: settings.fps, wifiFPS: settings.wifiFPS,
                             usbPreferred: settings.useUSB, touchEnabled: settings.touchEnabled, device: usbDevice)
         h264 = host
+        publishRemoteDisplayList(displays, to: host)
         host.onLink = { [weak self, weak host] link in
             DispatchQueue.main.async {
                 guard let self, let host, self.h264 === host else { return }
@@ -335,16 +371,31 @@ final class Engine {
             }
             let virtual = available.first { $0.displayID == preferredVirtual && isVirtualDisplay($0) }
                 ?? available.first(where: isVirtualDisplay)
-            let builtIn = available.first { CGDisplayIsBuiltin($0.displayID) != 0 }
-            guard let display = target == .builtIn ? builtIn : virtual, h264 === host,
-                  !captureSuspended, !needsRebuild else {
+            let selected: SCDisplay?
+            switch target {
+            case .builtIn:
+                selected = available.first { CGDisplayIsBuiltin($0.displayID) != 0 }
+            case .virtual:
+                selected = virtual
+            case .id(let id):
+                selected = available.first { $0.displayID == id }
+            }
+            guard h264 === host, !captureSuspended, !needsRebuild else {
                 host.rejectDisplaySwitch()
                 return
             }
-            let scale = target == .builtIn ? 1 : Settings.shared.scale
+            guard let display = selected else {
+                publishDisplayList(available)
+                publishRemoteDisplayList(available, to: host)
+                host.rejectDisplaySwitch()
+                return
+            }
+            let scale = CGDisplayIsBuiltin(display.displayID) != 0 ? 1 : Settings.shared.scale
             let size = try await host.switchDisplay(display, scale: scale, virtualDisplayID: virtual?.displayID)
             guard h264 === host, !captureSuspended, !needsRebuild else { return }
             rememberDisplay(display, persist: true)
+            publishDisplayList(available)
+            publishRemoteDisplayList(available, to: host)
             state?.frameSize = size
             state?.statusText = ""
         } catch {
@@ -719,7 +770,7 @@ enum EngineError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noDisplay:
-            return "No virtual display found. Create one in BetterDisplay, or pick a display in Settings."
+            return "Waiting for an available display…"
         case .selectedDisplayUnavailable:
             return "Waiting for the selected display to become available."
         }

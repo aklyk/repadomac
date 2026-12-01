@@ -55,9 +55,10 @@ fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-# The web viewer (Safari fallback) and the app icon.
+# The web viewer (Safari fallback), setup guide and app icon.
 cp -R Sources/ipadscreen/web "$APP/Contents/Resources/"
 cp assets/AppIcon.icns "$APP/Contents/Resources/"
+cp assets/repadomac/Extend-your-desktop.pdf "$APP/Contents/Resources/"
 
 if [ -f "$ARM" ] && [ -f "$X86" ]; then
     lipo -create "$ARM" "$X86" -output "$APP/Contents/MacOS/iPadScreen"
@@ -134,5 +135,5 @@ echo "  To install on another Mac:"
 echo "    1. Copy RePadoMac.app to /Applications"
 echo "    2. On first launch macOS blocks it (not notarized): open System"
 echo "       Settings › Privacy & Security and click Open Anyway"
-echo "    3. Install BetterDisplay for the virtual display"
+echo "    3. For an extended desktop, open Add a virtual display in RePadoMac"
 echo ""

@@ -28,6 +28,7 @@ final class Settings {
         static let scale = "scale"
         static let useUSB = "useUSB"
         static let displayID = "displayID"
+        static let lastPhysicalDisplay = "lastPhysicalDisplay"
         static let port = "port"
         static let pairingCode = "pairingCode"
         static let pairedDevices = "pairedDevices"
@@ -189,6 +190,11 @@ final class Settings {
     var displayID: UInt32 {
         get { read { UInt32(defaults.integer(forKey: Key.displayID)) } }
         set { write { defaults.set(Int(newValue), forKey: Key.displayID) } }
+    }
+
+    var lastPhysicalDisplay: String? {
+        get { read { defaults.string(forKey: Key.lastPhysicalDisplay) } }
+        set { write { defaults.set(newValue, forKey: Key.lastPhysicalDisplay) } }
     }
 
     var port: UInt16 {
