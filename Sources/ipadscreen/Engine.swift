@@ -183,22 +183,19 @@ final class Engine {
         rememberDisplay(display)
         let settings = Settings.shared
 
-        // With no explicit scale, bring a HiDPI display down to its logical size.
-        var scale = settings.scale
-        if let auto = autoScale(for: display), scale == 1.0 {
-            scale = auto
-        }
-
         linkMode = settings.useUSB ? .usb : .wifi
         if settings.codec == .h264 {
-            try await startH264(display: display, scale: scale)
+            // H.264 fits the display's logical size to the iPad's pixel budget.
+            try await startH264(display: display, scale: settings.scale)
             return
         }
 
+        // Keep the legacy JPEG stream's HiDPI scaling behavior.
+        let requestedScale = settings.scale
+        let scale = requestedScale == 1.0 ? autoScale(for: display) ?? requestedScale : requestedScale
         let width = evenDimension(Double(display.width) * scale)
         let height = evenDimension(Double(display.height) * scale)
 
-        linkMode = settings.useUSB ? .usb : .wifi
         let server = StreamServer(
             port: settings.port,
             webRoot: resolveWebRoot(),
