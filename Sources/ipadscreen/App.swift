@@ -19,7 +19,7 @@ struct Options {
     var forceUSB: Bool?
     var codec: ScreenCodec?
     var device: String?
-    var androidUSB: AndroidUSBProfile?
+    var androidStream: AndroidStreamProfile?
 }
 
 func parseArguments() -> Options {
@@ -66,14 +66,28 @@ func parseArguments() -> Options {
             opts.device = value
             args.removeFirst()
         case "--android-usb":
-            guard args.count >= 3, let profile = AndroidUSBProfile(
-                port: args[0], dimensions: args[1], bitrateKbps: args[2]
-            ) else {
-                print("Expected --android-usb PORT WIDTHxHEIGHT BITRATE_KBPS")
+            guard let port = args.first.flatMap(UInt16.init), port > 0 else {
+                print("Expected --android-usb PORT [WIDTHxHEIGHT BITRATE_KBPS]")
                 exit(2)
             }
-            opts.androidUSB = profile
-            args.removeFirst(3)
+            args.removeFirst()
+            let custom = args.first.map { !$0.hasPrefix("-") } ?? false
+            let dimensions = custom ? args[0] : "2048x1536"
+            let bitrate = custom ? args.dropFirst().first ?? "" : "30000"
+            guard let profile = AndroidStreamProfile(link: .usb(port), dimensions: dimensions, bitrateKbps: bitrate) else {
+                print("Expected --android-usb PORT [WIDTHxHEIGHT BITRATE_KBPS]")
+                exit(2)
+            }
+            opts.androidStream = profile
+            if custom { args.removeFirst(2) }
+        case "--android-wifi":
+            let custom = args.first.map { !$0.hasPrefix("-") } ?? false
+            let bitrate = custom ? args.removeFirst() : "16000"
+            guard let profile = AndroidStreamProfile(link: .wifi, dimensions: "1600x1200", bitrateKbps: bitrate) else {
+                print("Expected --android-wifi [BITRATE_KBPS in 12000...20000]")
+                exit(2)
+            }
+            opts.androidStream = profile
         case "--headless", "-H":
             opts.headless = true
         case "--verbose", "-v":
@@ -87,10 +101,10 @@ func parseArguments() -> Options {
             exit(1)
         }
     }
-    if opts.androidUSB != nil {
+    if let android = opts.androidStream {
         opts.headless = true
         opts.codec = .h264
-        opts.forceUSB = true
+        opts.forceUSB = android.link.usesUSB
     }
     return opts
 }
@@ -115,8 +129,10 @@ func printUsage() {
           --wifi           use Wi-Fi even when the cable is attached
           --codec <name>   h264 or jpeg (default: h264)
           --udid <id>      select the USB iPad when more than one is attached
-          --android-usb <port> <width>x<height> <kbps>
-                           run a headless H.264 host over an existing ADB forward
+          --android-usb <port> [<width>x<height> <kbps>]
+                           run a headless H.264 host over ADB (2048x1536 at 30000 kbps)
+          --android-wifi [<kbps>]
+                           run the paired Android Wi-Fi host (1600x1200 at 16000 kbps)
       -v, --verbose         verbose logging
       -h, --help            show this help
 
@@ -271,7 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Log.verbose = options.verbose
         Settings.shared.applyCommandLine(options)
         engine.usbDevice = options.device
-        engine.androidUSB = options.androidUSB
+        engine.androidStream = options.androidStream
         state.targetFPS = Settings.shared.fps
         state.useUSB = Settings.shared.useUSB
         state.codec = Settings.shared.codec
@@ -494,8 +510,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let ip = localIPAddress() ?? "<mac-ip>"
                 print("Safari on the iPad: http://\(ip):\(Settings.shared.port)")
                 print("Pairing code: \(Settings.shared.pairingCode)")
-            } else if let android = options.androidUSB {
-                print("Waiting for the Android viewer on localhost:\(android.port).")
+            } else if let android = options.androidStream {
+                switch android.link {
+                case .usb(let port): print("Waiting for the Android viewer on localhost:\(port).")
+                case .wifi:
+                    print("Waiting for the paired Android viewer on \(localIPAddress() ?? "<mac-ip>"):\(AndroidStreamProfile.Link.wifiPort).")
+                }
             } else {
                 print("Open RePadoMac on the iPad. Connect USB once to enable Wi-Fi pairing.")
             }

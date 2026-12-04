@@ -13,7 +13,7 @@ final class Engine {
     private var h264: H264Host?
     private var transitioning = false
     var usbDevice: String?
-    var androidUSB: AndroidUSBProfile?
+    var androidStream: AndroidStreamProfile?
     private var capture: ScreenCaptureEngine?
     private var cursorStream: CursorStream?
     private var iproxy: Process?
@@ -280,9 +280,9 @@ final class Engine {
         let settings = Settings.shared
         let virtualDisplayID = isVirtualDisplay(display) ? display.displayID : pickVirtualDisplay()?.displayID
         let host = H264Host(display: display, virtualDisplayID: virtualDisplayID, scale: scale,
-                            fps: settings.fps, wifiFPS: settings.wifiFPS,
+                            fps: settings.fps, wifiFPS: androidStream == nil ? settings.wifiFPS : settings.fps,
                             usbPreferred: settings.useUSB, touchEnabled: settings.touchEnabled,
-                            device: usbDevice, androidUSB: androidUSB)
+                            device: usbDevice, androidStream: androidStream)
         h264 = host
         publishRemoteDisplayList(displays, to: host)
         host.onLink = { [weak self, weak host] link in
@@ -479,8 +479,9 @@ final class Engine {
 
     /// Frame rate can change without interrupting the stream.
     func applyFrameRate() async {
-        h264?.updateFPS(Settings.shared.fps, wifiFPS: Settings.shared.wifiFPS)
-        await capture?.updateFrameRate(Settings.shared.fps)
+        let fps = Settings.shared.fps
+        h264?.updateFPS(fps, wifiFPS: androidStream == nil ? Settings.shared.wifiFPS : fps)
+        await capture?.updateFrameRate(fps)
     }
 
     func applyBitrate() {

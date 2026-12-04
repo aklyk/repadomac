@@ -44,7 +44,8 @@ final class Settings {
     }
 
     private init() {
-        if CommandLine.arguments.contains("--android-usb"),
+        let arguments = CommandLine.arguments
+        if (arguments.contains("--android-usb") || arguments.contains("--android-wifi")),
            let androidDefaults = UserDefaults(suiteName: "com.aklyk.repadomac.android-usb") {
             defaults = androidDefaults
         } else {

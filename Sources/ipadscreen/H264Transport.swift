@@ -2,18 +2,31 @@ import CoreGraphics
 import Foundation
 import Network
 
-struct AndroidUSBProfile {
-    let port: UInt16
+struct AndroidStreamProfile {
+    enum Link {
+        case usb(UInt16)
+        case wifi
+
+        static let wifiPort: UInt16 = 19780
+
+        var usesUSB: Bool {
+            if case .usb = self { return true }
+            return false
+        }
+    }
+
+    let link: Link
     let maxVideoSize: CGSize
     let bitrate: Int
 
-    init?(port: String, dimensions: String, bitrateKbps: String) {
+    init?(link: Link, dimensions: String, bitrateKbps: String) {
         let sides = dimensions.split(separator: "x", omittingEmptySubsequences: false)
-        guard let port = UInt16(port), port > 0, sides.count == 2,
+        let rates = link.usesUSB ? 1_000...50_000 : 12_000...20_000
+        guard sides.count == 2,
               let width = Int(sides[0]), (64...2048).contains(width), width.isMultiple(of: 2),
               let height = Int(sides[1]), (64...1536).contains(height), height.isMultiple(of: 2),
-              let kbps = Int(bitrateKbps), (1_000...50_000).contains(kbps) else { return nil }
-        self.port = port
+              let kbps = Int(bitrateKbps), rates.contains(kbps) else { return nil }
+        self.link = link
         maxVideoSize = CGSize(width: width, height: height)
         bitrate = kbps * 1_000
     }
@@ -36,7 +49,7 @@ final class H264Transport {
 
     private let queue: DispatchQueue
     private let device: String?
-    private let androidPort: UInt16?
+    private let androidLink: AndroidStreamProfile.Link?
     private var listener: NWListener?
     private var proxy: Process?
     private var peers: [ObjectIdentifier: Peer] = [:]
@@ -49,15 +62,15 @@ final class H264Transport {
     var onModeRequest: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
 
-    init(queue: DispatchQueue, usbPreferred: Bool, device: String?, androidPort: UInt16? = nil) {
+    init(queue: DispatchQueue, usbPreferred: Bool, device: String?, androidLink: AndroidStreamProfile.Link? = nil) {
         self.queue = queue
         self.usbPreferred = usbPreferred
         self.device = device
-        self.androidPort = androidPort
+        self.androidLink = androidLink
     }
 
     func start() throws {
-        if androidPort != nil {
+        if case .usb = androidLink {
             maintainUSB()
             return
         }
@@ -66,8 +79,9 @@ final class H264Transport {
         if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ip.version = .v4 }
         if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options { tcp.noDelay = true }
 
-        let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: H264Wire.wifiPort)!)
-        listener.service = NWListener.Service(type: H264Wire.service)
+        let port = androidLink == nil ? H264Wire.wifiPort : AndroidStreamProfile.Link.wifiPort
+        let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
+        if androidLink == nil { listener.service = NWListener.Service(type: H264Wire.service) }
         listener.stateUpdateHandler = { [weak self] state in
             if case let .failed(error) = state { self?.onError?("Wi-Fi listener: \(error.localizedDescription)") }
         }
@@ -130,7 +144,8 @@ final class H264Transport {
 
     private func maintainUSB() {
         guard usbPreferred, !stopped else { return }
-        if androidPort == nil, proxy?.isRunning != true {
+        if case .wifi = androidLink { return }
+        if androidLink == nil, proxy?.isRunning != true {
             guard let path = findExecutable("iproxy") else { return }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: path)
@@ -144,7 +159,8 @@ final class H264Transport {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let parameters = NWParameters(tls: nil, tcp: tcp)
-        let port = androidPort ?? H264Wire.usbPort
+        let port: UInt16
+        if case let .usb(forwardedPort) = androidLink { port = forwardedPort } else { port = H264Wire.usbPort }
         let link = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!, using: parameters)
         add(link, usb: true)
     }

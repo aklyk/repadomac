@@ -1,17 +1,14 @@
 package com.aklyk.repadomac.android;
 
+import android.content.SharedPreferences;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
 import android.view.Surface;
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
-import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -19,42 +16,54 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
-final class UsbViewer implements Closeable {
+final class StreamViewer implements Closeable {
     static final String TAG = "RePadoMacBench";
+    static final String PAIRING_KEY = "pairingKey";
+    static final String PAIRED_HOST = "pairedHost";
     private static final int PORT = 19777;
-    private static final int MAX_RECORD = 1_000_005;
     private static final String DECODER = "OMX.Nvidia.h264.decode";
     private static final byte[] START_CODE = {0, 0, 0, 1};
 
     interface Listener {
-        void format(int width, int height);
-        void stats(int width, int height, double fps);
+        void format(int width, int height, boolean wifi);
+        void stats(int width, int height, double fps, boolean wifi);
         void status(String message);
     }
 
     private final Surface surface;
     private final String deviceId;
+    private final SharedPreferences preferences;
     private final Listener listener;
-    private final Thread worker = new Thread(this::receive, "repadomac-usb");
+    private final Thread worker = new Thread(this::receive, "repadomac-stream");
     private volatile boolean closed;
-    private volatile ServerSocket server;
-    private volatile Socket connection;
+    private volatile String wifiHost;
+    private ServerSocket server;
+    private Socket connection;
 
-    UsbViewer(Surface surface, String deviceId, Listener listener) {
+    StreamViewer(Surface surface, String deviceId, SharedPreferences preferences, String wifiHost, Listener listener) {
         this.surface = surface;
         this.deviceId = deviceId;
+        this.preferences = preferences;
+        this.wifiHost = wifiHost;
         this.listener = listener;
     }
 
     void start() { worker.start(); }
 
-    @Override public void close() {
+    synchronized void selectHost(String host) {
+        if (closed || Objects.equals(wifiHost, host)) return;
+        wifiHost = host;
+        closeQuietly(connection);
+        closeQuietly(server);
+    }
+
+    @Override public synchronized void close() {
         closed = true;
         closeQuietly(connection);
         closeQuietly(server);
@@ -62,68 +71,85 @@ final class UsbViewer implements Closeable {
     }
 
     private void receive() {
-        try (ServerSocket listenerSocket = new ServerSocket()) {
-            server = listenerSocket;
-            listenerSocket.setReuseAddress(true);
-            listenerSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT));
-            Log.i(TAG, "Waiting on loopback:" + PORT);
-            while (!closed) {
-                try (Socket peer = listenerSocket.accept()) {
+        while (!closed) {
+            String host = wifiHost;
+            boolean wifi = host != null;
+            String label = wifi ? "Wi-Fi" : "USB";
+            listener.status("Waiting for RePadoMac over " + label);
+            try (Socket peer = wifi ? new Socket() : acceptUSB()) {
+                synchronized (this) {
+                    if (closed || !Objects.equals(wifiHost, host)) continue;
                     connection = peer;
-                    if (!closed) receiveSession(peer);
-                } catch (EOFException ignored) {
-                    Log.i(TAG, "USB peer disconnected");
-                } catch (Exception failure) {
-                    if (!closed) Log.w(TAG, "USB session ended", failure);
-                } finally {
-                    connection = null;
-                    if (!closed) listener.status("Waiting for RePadoMac over USB");
                 }
+                if (wifi) peer.connect(new InetSocketAddress(host, VideoLink.WIFI_PORT), 3_000);
+                peer.setSoTimeout(8_000);
+                receiveSession(peer, wifi);
+            } catch (EOFException ignored) {
+                if (!closed) Log.i(TAG, label + " peer disconnected");
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (IOException | RuntimeException error) {
+                if (!closed && Objects.equals(wifiHost, host)) {
+                    Log.w(TAG, label + " session ended", error);
+                }
+            } finally {
+                synchronized (this) { connection = null; }
             }
-        } catch (IOException failure) {
-            if (!closed) {
-                Log.e(TAG, "Could not listen on USB", failure);
-                listener.status("Could not start USB listener");
+            if (!closed && Objects.equals(wifiHost, host)) {
+                try { Thread.sleep(wifi ? 1_000 : 200); }
+                catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return; }
             }
-        } finally {
-            server = null;
         }
     }
 
-    private void receiveSession(Socket peer) throws IOException, InterruptedException {
-        peer.setTcpNoDelay(true);
-        DataInputStream input = new DataInputStream(new BufferedInputStream(peer.getInputStream(), 65_536));
-        DataOutputStream output = new DataOutputStream(new BufferedOutputStream(peer.getOutputStream()));
-        byte[] greeting = ("2 " + deviceId).getBytes(StandardCharsets.US_ASCII);
-        output.writeByte('I');
-        output.writeInt(greeting.length);
-        output.write(greeting);
-        output.flush();
+    private Socket acceptUSB() throws IOException {
+        try (ServerSocket listenerSocket = new ServerSocket()) {
+            synchronized (this) {
+                if (closed || wifiHost != null) throw new IOException("USB session cancelled");
+                server = listenerSocket;
+            }
+            listenerSocket.setReuseAddress(true);
+            listenerSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT));
+            Log.i(TAG, "Waiting on loopback:" + PORT);
+            return listenerSocket.accept();
+        } finally {
+            synchronized (this) { server = null; }
+        }
+    }
+
+    private void receiveSession(Socket peer, boolean wifi) throws IOException, InterruptedException {
+        VideoLink link = new VideoLink(peer);
+        if (wifi) {
+            link.authenticate(deviceId, preferences.getString(PAIRING_KEY, null));
+            Log.i(TAG, "Authenticated Mac over Wi-Fi");
+        } else {
+            String[] pairing = link.pairUSB(deviceId);
+            SharedPreferences.Editor editor = preferences.edit().putString(PAIRING_KEY, pairing[0]);
+            if (!pairing[1].equals("-")) editor.putString(PAIRED_HOST, pairing[1]);
+            editor.apply();
+        }
         Decoder decoder = null;
-        boolean ready = false;
         boolean haveKeyframe = false;
         try {
             while (!closed) {
-                int type = input.readUnsignedByte();
-                int size = input.readInt();
-                if (size < 0 || size > MAX_RECORD) throw new IOException("Invalid record size");
-                byte[] body = new byte[size];
-                input.readFully(body);
-                if (!ready) {
-                    if (type != 'J') throw new IOException("Unexpected USB handshake");
-                    ready = true;
-                } else if (type == 'H') {
+                VideoLink.Record record = link.receive();
+                byte[] body = record.data;
+                int size = body.length;
+                if (record.type == 'N') {
+                    link.send('N', VideoLink.EMPTY);
+                } else if (record.type == 'H') {
                     if (decoder != null) decoder.close();
-                    decoder = new Decoder(peer, output, new VideoFormat(body));
+                    decoder = new Decoder(peer, link, new VideoFormat(body), wifi);
                     haveKeyframe = false;
-                } else if (type == 'V' && size > 5 && decoder != null) {
+                } else if (record.type == 'V' && size > 5 && decoder != null) {
                     ByteBuffer payload = ByteBuffer.wrap(body);
                     int sequence = payload.getInt();
                     int flags = payload.get() & 255;
                     int offset = (flags & 2) != 0 ? 13 : 5;
                     if (size <= offset) throw new IOException("Empty video sample");
                     if (!haveKeyframe && (flags & 1) == 0) {
-                        acknowledge(output, sequence);
+                        acknowledge(link, sequence);
                         continue;
                     }
                     haveKeyframe = true;
@@ -135,13 +161,8 @@ final class UsbViewer implements Closeable {
         }
     }
 
-    private static void acknowledge(DataOutputStream output, int sequence) throws IOException {
-        synchronized (output) {
-            output.writeByte('A');
-            output.writeInt(4);
-            output.writeInt(sequence);
-            output.flush();
-        }
+    private static void acknowledge(VideoLink link, int sequence) throws IOException {
+        link.send('A', ByteBuffer.allocate(Integer.BYTES).putInt(sequence).array());
     }
 
     private static void closeQuietly(Closeable resource) {
@@ -216,8 +237,9 @@ final class UsbViewer implements Closeable {
 
     private final class Decoder implements Closeable {
         private final Socket peer;
-        private final DataOutputStream output;
+        private final VideoLink link;
         private final VideoFormat format;
+        private final boolean wifi;
         private final HandlerThread codecThread = new HandlerThread("repadomac-decoder");
         private final Handler handler;
         private final MediaCodec codec;
@@ -228,10 +250,11 @@ final class UsbViewer implements Closeable {
         private long intervalStartNs = System.nanoTime();
         private long lastPts;
 
-        Decoder(Socket peer, DataOutputStream output, VideoFormat format) throws IOException {
+        Decoder(Socket peer, VideoLink link, VideoFormat format, boolean wifi) throws IOException {
             this.peer = peer;
-            this.output = output;
+            this.link = link;
             this.format = format;
+            this.wifi = wifi;
             codec = MediaCodec.createByCodecName(DECODER);
             codecThread.start();
             handler = new Handler(codecThread.getLooper());
@@ -239,7 +262,7 @@ final class UsbViewer implements Closeable {
                 MediaFormat video = MediaFormat.createVideoFormat("video/avc", format.width, format.height);
                 video.setByteBuffer("csd-0", format.sps);
                 video.setByteBuffer("csd-1", format.pps);
-                video.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_RECORD + 64);
+                video.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, VideoLink.MAX_RECORD + 64);
                 codec.setCallback(new MediaCodec.Callback() {
                     @Override public void onInputBufferAvailable(MediaCodec current, int index) {
                         if (stopped) return;
@@ -270,7 +293,7 @@ final class UsbViewer implements Closeable {
                     renderDelayUs += Math.max(0, timeNs / 1_000L - pts);
                 }, handler);
                 codec.start();
-                listener.format(format.width, format.height);
+                listener.format(format.width, format.height, wifi);
                 Log.i(TAG, "Decoder " + codec.getName() + " " + format.width + "x" + format.height);
                 handler.postDelayed(this::report, 1_000);
             } catch (RuntimeException failure) {
@@ -301,7 +324,7 @@ final class UsbViewer implements Closeable {
                         frame.keyframe ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
                     submitted++;
                     bytes += frame.data.length + 5;
-                    acknowledge(output, frame.sequence);
+                    acknowledge(link, frame.sequence);
                 } catch (IOException | RuntimeException failure) {
                     fail(failure);
                     return;
@@ -318,7 +341,7 @@ final class UsbViewer implements Closeable {
             Log.i(TAG, String.format(Locale.US,
                 "sample %dx%d seconds=%.3f submitted=%d decoded=%d rendered=%d fps=%.2f mbps=%.2f render_ms=%.2f",
                 format.width, format.height, elapsed, submitted, decoded, rendered, fps, bytes * 8 / elapsed / 1e6, delay));
-            listener.stats(format.width, format.height, fps);
+            listener.stats(format.width, format.height, fps, wifi);
             submitted = decoded = rendered = bytes = renderDelayUs = 0;
             intervalStartNs = now;
             handler.postDelayed(this::report, 1_000);
