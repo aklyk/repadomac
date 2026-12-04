@@ -13,6 +13,7 @@ final class Engine {
     private var h264: H264Host?
     private var transitioning = false
     var usbDevice: String?
+    var androidUSB: AndroidUSBProfile?
     private var capture: ScreenCaptureEngine?
     private var cursorStream: CursorStream?
     private var iproxy: Process?
@@ -280,7 +281,8 @@ final class Engine {
         let virtualDisplayID = isVirtualDisplay(display) ? display.displayID : pickVirtualDisplay()?.displayID
         let host = H264Host(display: display, virtualDisplayID: virtualDisplayID, scale: scale,
                             fps: settings.fps, wifiFPS: settings.wifiFPS,
-                            usbPreferred: settings.useUSB, touchEnabled: settings.touchEnabled, device: usbDevice)
+                            usbPreferred: settings.useUSB, touchEnabled: settings.touchEnabled,
+                            device: usbDevice, androidUSB: androidUSB)
         h264 = host
         publishRemoteDisplayList(displays, to: host)
         host.onLink = { [weak self, weak host] link in

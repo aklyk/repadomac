@@ -18,7 +18,7 @@ final class Settings {
     /// Called whenever a setting changes. The engine and the UI subscribe.
     var onChange: ((Settings) -> Void)?
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let lock = NSLock()
 
     private enum Key {
@@ -44,7 +44,13 @@ final class Settings {
     }
 
     private init() {
-        migrateLegacySettings()
+        if CommandLine.arguments.contains("--android-usb"),
+           let androidDefaults = UserDefaults(suiteName: "com.aklyk.repadomac.android-usb") {
+            defaults = androidDefaults
+        } else {
+            defaults = .standard
+            migrateLegacySettings()
+        }
         defaults.register(defaults: [
             Key.fps: 60,
             Key.codec: ScreenCodec.h264.rawValue,

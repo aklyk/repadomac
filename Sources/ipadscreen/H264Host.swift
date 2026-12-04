@@ -15,9 +15,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         let width: Int
         let height: Int
 
-        init(_ display: SCDisplay, scale: Double) {
+        init(_ display: SCDisplay, scale: Double, maximum: CGSize) {
             self.display = display
-            let clamped = min(scale, 1024.0 / Double(display.width), 768.0 / Double(display.height))
+            let clamped = min(scale, maximum.width / Double(display.width), maximum.height / Double(display.height))
             width = max(2, evenDimension(Double(display.width) * clamped))
             height = max(2, evenDimension(Double(display.height) * clamped))
         }
@@ -55,6 +55,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     var frameSize: CGSize { queue.sync { source.size } }
 
     private var source: CaptureSource
+    private let maxVideoSize: CGSize
+    private let androidUSB: AndroidUSBProfile?
     private let queue: DispatchQueue
     private let transport: H264Transport
     private let mouse: MouseInput
@@ -136,8 +138,11 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     @MainActor
     init(display: SCDisplay, virtualDisplayID: CGDirectDisplayID?, scale: Double, fps: Int, wifiFPS: Int,
-         usbPreferred: Bool, touchEnabled: Bool, device: String?) {
-        source = CaptureSource(display, scale: scale)
+         usbPreferred: Bool, touchEnabled: Bool, device: String?, androidUSB: AndroidUSBProfile? = nil) {
+        let maximum = androidUSB?.maxVideoSize ?? CGSize(width: 1024, height: 768)
+        maxVideoSize = maximum
+        source = CaptureSource(display, scale: scale, maximum: maximum)
+        self.androidUSB = androidUSB
         self.virtualDisplayID = virtualDisplayID
         targetFPS = fps
         self.wifiFPS = wifiFPS
@@ -146,7 +151,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         clipboard = RemoteClipboard()
         let queue = DispatchQueue(label: "ipadscreen.h264", qos: .userInteractive)
         self.queue = queue
-        transport = H264Transport(queue: queue, usbPreferred: usbPreferred, device: device)
+        transport = H264Transport(queue: queue, usbPreferred: usbPreferred, device: device,
+                                  androidPort: androidUSB?.port)
         super.init()
         transport.onLink = { [weak self] in self?.linkChanged($0) }
         transport.onControl = { [weak self] in self?.control($0, $1) }
@@ -155,7 +161,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() async throws {
-        let bitrate = Settings.shared.usbBitrateKbps * 1_000
+        let bitrate = targetBitrate(wifi: false)
         let (capture, size, fps) = try queue.sync {
             guard !stopped else { throw CancellationError() }
             encoder = try makeEncoder(for: source, fps: targetFPS, bitrate: bitrate, wifi: false)
@@ -216,7 +222,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Prepare capture before retiring the old source. Transport, pairing, and
     /// clipboard state belong to the host and stay live throughout the switch.
     func switchDisplay(_ display: SCDisplay, scale: Double, virtualDisplayID: CGDirectDisplayID?) async throws -> CGSize {
-        let next = CaptureSource(display, scale: scale)
+        let next = CaptureSource(display, scale: scale, maximum: maxVideoSize)
         let candidate: SCStream? = try queue.sync {
             guard !stopped, changingDisplay, pendingCapture == nil else {
                 throw H264HostError("A display switch is unavailable.")
@@ -244,7 +250,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
                 if let error = pending.error { throw error }
                 let wifi = transportInUse == .wifi
-                let rate = (wifi ? Settings.shared.wifiBitrateKbps : Settings.shared.usbBitrateKbps) * 1_000
+                let rate = targetBitrate(wifi: wifi)
                 let replacement = try makeEncoder(for: next, fps: linkFPS, bitrate: rate, wifi: wifi)
 
                 let previous = capture
@@ -463,12 +469,15 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         updateEncoderBitrate()
     }
 
+    private func targetBitrate(wifi: Bool) -> Int {
+        if wifi { return Settings.shared.wifiBitrateKbps * 1_000 }
+        return androidUSB?.bitrate ?? Settings.shared.usbBitrateKbps * 1_000
+    }
+
     private func updateEncoderBitrate() {
         guard !stopped, let link = transportInUse else { return }
-        let settings = Settings.shared
         let wifi = link == .wifi
-        let kbps = wifi ? settings.wifiBitrateKbps : settings.usbBitrateKbps
-        let rate = kbps * 1_000
+        let rate = targetBitrate(wifi: wifi)
         guard appliedBitrate != rate || encoderUsesWiFi != wifi else { return }
 
         // Some hardware encoders accept a property update after their first
@@ -477,7 +486,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         do {
             let replacement = try makeEncoder(for: source, fps: linkFPS, bitrate: rate, wifi: wifi)
             replaceEncoder(replacement, bitrate: rate, wifi: wifi)
-            Log.debug("H.264 \(link.rawValue) target bitrate: \(kbps) kbps")
+            Log.debug("H.264 \(link.rawValue) target bitrate: \(rate / 1_000) kbps")
         } catch {
             onError?("Could not apply the H.264 bitrate. \(error.localizedDescription)")
         }

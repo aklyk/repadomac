@@ -1,5 +1,23 @@
+import CoreGraphics
 import Foundation
 import Network
+
+struct AndroidUSBProfile {
+    let port: UInt16
+    let maxVideoSize: CGSize
+    let bitrate: Int
+
+    init?(port: String, dimensions: String, bitrateKbps: String) {
+        let sides = dimensions.split(separator: "x", omittingEmptySubsequences: false)
+        guard let port = UInt16(port), port > 0, sides.count == 2,
+              let width = Int(sides[0]), (64...2048).contains(width), width.isMultiple(of: 2),
+              let height = Int(sides[1]), (64...1536).contains(height), height.isMultiple(of: 2),
+              let kbps = Int(bitrateKbps), (1_000...50_000).contains(kbps) else { return nil }
+        self.port = port
+        maxVideoSize = CGSize(width: width, height: height)
+        bitrate = kbps * 1_000
+    }
+}
 
 /// Both Network.framework and the encoder run on the same serial queue.
 final class H264Transport {
@@ -18,6 +36,7 @@ final class H264Transport {
 
     private let queue: DispatchQueue
     private let device: String?
+    private let androidPort: UInt16?
     private var listener: NWListener?
     private var proxy: Process?
     private var peers: [ObjectIdentifier: Peer] = [:]
@@ -30,13 +49,18 @@ final class H264Transport {
     var onModeRequest: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
 
-    init(queue: DispatchQueue, usbPreferred: Bool, device: String?) {
+    init(queue: DispatchQueue, usbPreferred: Bool, device: String?, androidPort: UInt16? = nil) {
         self.queue = queue
         self.usbPreferred = usbPreferred
         self.device = device
+        self.androidPort = androidPort
     }
 
     func start() throws {
+        if androidPort != nil {
+            maintainUSB()
+            return
+        }
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ip.version = .v4 }
@@ -105,8 +129,9 @@ final class H264Transport {
     private func sendMode() { send(0x4d, Data([usbPreferred ? 0 : 1])) }
 
     private func maintainUSB() {
-        guard usbPreferred, !stopped, let path = findExecutable("iproxy") else { return }
-        if proxy?.isRunning != true {
+        guard usbPreferred, !stopped else { return }
+        if androidPort == nil, proxy?.isRunning != true {
+            guard let path = findExecutable("iproxy") else { return }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: path)
             process.arguments = ["-s", "127.0.0.1"] + (device.map { ["-u", $0] } ?? []) +
@@ -119,7 +144,8 @@ final class H264Transport {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let parameters = NWParameters(tls: nil, tcp: tcp)
-        let link = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: H264Wire.usbPort)!, using: parameters)
+        let port = androidPort ?? H264Wire.usbPort
+        let link = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!, using: parameters)
         add(link, usb: true)
     }
 

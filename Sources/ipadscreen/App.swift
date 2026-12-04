@@ -19,6 +19,7 @@ struct Options {
     var forceUSB: Bool?
     var codec: ScreenCodec?
     var device: String?
+    var androidUSB: AndroidUSBProfile?
 }
 
 func parseArguments() -> Options {
@@ -64,6 +65,15 @@ func parseArguments() -> Options {
             }
             opts.device = value
             args.removeFirst()
+        case "--android-usb":
+            guard args.count >= 3, let profile = AndroidUSBProfile(
+                port: args[0], dimensions: args[1], bitrateKbps: args[2]
+            ) else {
+                print("Expected --android-usb PORT WIDTHxHEIGHT BITRATE_KBPS")
+                exit(2)
+            }
+            opts.androidUSB = profile
+            args.removeFirst(3)
         case "--headless", "-H":
             opts.headless = true
         case "--verbose", "-v":
@@ -76,6 +86,11 @@ func parseArguments() -> Options {
             printUsage()
             exit(1)
         }
+    }
+    if opts.androidUSB != nil {
+        opts.headless = true
+        opts.codec = .h264
+        opts.forceUSB = true
     }
     return opts
 }
@@ -100,6 +115,8 @@ func printUsage() {
           --wifi           use Wi-Fi even when the cable is attached
           --codec <name>   h264 or jpeg (default: h264)
           --udid <id>      select the USB iPad when more than one is attached
+          --android-usb <port> <width>x<height> <kbps>
+                           run a headless H.264 host over an existing ADB forward
       -v, --verbose         verbose logging
       -h, --help            show this help
 
@@ -254,6 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Log.verbose = options.verbose
         Settings.shared.applyCommandLine(options)
         engine.usbDevice = options.device
+        engine.androidUSB = options.androidUSB
         state.targetFPS = Settings.shared.fps
         state.useUSB = Settings.shared.useUSB
         state.codec = Settings.shared.codec
@@ -476,6 +494,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let ip = localIPAddress() ?? "<mac-ip>"
                 print("Safari on the iPad: http://\(ip):\(Settings.shared.port)")
                 print("Pairing code: \(Settings.shared.pairingCode)")
+            } else if let android = options.androidUSB {
+                print("Waiting for the Android viewer on localhost:\(android.port).")
             } else {
                 print("Open RePadoMac on the iPad. Connect USB once to enable Wi-Fi pairing.")
             }
