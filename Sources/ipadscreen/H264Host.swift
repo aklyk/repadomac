@@ -296,6 +296,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                 if displayOptions.contains(where: { $0.id == display.displayID && !$0.isVirtual }) {
                     lastPhysicalDisplayID = display.displayID
                 }
+                if usesAndroid && remoteControls { sendCapabilities() }
                 mouse.useDisplay(display.displayID)
                 invalidateFocusCheck()
                 replaceEncoder(replacement, bitrate: rate, wifi: wifi)
@@ -908,15 +909,24 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private var canSharpenZoom: Bool {
+        guard let mode = CGDisplayCopyDisplayMode(source.display.displayID) else { return false }
+        return Double(mode.pixelWidth) >= Double(source.width) * 1.05 &&
+            Double(mode.pixelHeight) >= Double(source.height) * 1.05
+    }
+
+    private func sendCapabilities() {
+        let flags = RemoteControlRecord.scrollPhasesFlag |
+            (!usesAndroid || canSharpenZoom ? RemoteControlRecord.regionZoomFlag : 0) |
+            RemoteControlRecord.batteryLevelFlag | RemoteControlRecord.batteryPowerFlag |
+            RemoteControlRecord.displayListFlag | RemoteControlRecord.pointerModifiersFlag |
+            (Settings.shared.clipboardSyncEnabled ? RemoteControlRecord.clipboardFlag : 0)
+        transport.send(RemoteControlRecord.capabilities, Data([RemoteControlRecord.version, flags]))
+    }
+
     private func announceRemoteControls() {
         let enabled = remoteControls && Settings.shared.clipboardSyncEnabled
-        if remoteControls {
-            let flags = RemoteControlRecord.scrollPhasesFlag | RemoteControlRecord.regionZoomFlag |
-                RemoteControlRecord.batteryLevelFlag | RemoteControlRecord.batteryPowerFlag |
-                RemoteControlRecord.displayListFlag | RemoteControlRecord.pointerModifiersFlag |
-                (enabled ? RemoteControlRecord.clipboardFlag : 0)
-            transport.send(RemoteControlRecord.capabilities, Data([RemoteControlRecord.version, flags]))
-        }
+        if remoteControls { sendCapabilities() }
         let epoch = controlEpoch
         DispatchQueue.main.async { [clipboard, weak self] in
             clipboard.connect(enabled ? epoch : nil) { [weak self] data in
@@ -1085,9 +1095,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             if data.isEmpty {
                 requestedRegion = nil
             } else {
-                guard let mode = CGDisplayCopyDisplayMode(source.display.displayID),
-                      Double(mode.pixelWidth) >= Double(source.width) * 1.05,
-                      Double(mode.pixelHeight) >= Double(source.height) * 1.05,
+                guard canSharpenZoom,
                       let region = CaptureRegion(data, display: source.display) else { return }
                 requestedRegion = region
             }

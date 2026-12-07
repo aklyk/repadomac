@@ -37,12 +37,21 @@ final class VideoViewport extends FrameLayout {
     private int snapshotRevision;
     private boolean holdSnapshot;
     private boolean streamVisible;
+    private long expectedRegion;
     private Runnable deferredSharpZoom;
-    private final Runnable finishReset = () -> {
+    private final Runnable finishTransition = this::finishSnapshotTransition;
+
+    private void finishSnapshotTransition() {
+        if (expectedRegion != 0 && isZoomed()) {
+            holdSnapshot = false;
+            expectedRegion = 0;
+            mask.invalidate();
+            return;
+        }
         Runnable deferred = deferredSharpZoom;
         clearSnapshot();
         if (deferred != null && isZoomed()) rememberFullPicture(deferred);
-    };
+    }
 
     VideoViewport(Context context) {
         super(context);
@@ -91,9 +100,10 @@ final class VideoViewport extends FrameLayout {
         if (encoded.equals(region)) return;
         encoded.set(region);
         updateTransform();
-        if (holdSnapshot || !isCropped() && deferredSharpZoom != null) {
-            removeCallbacks(finishReset);
-            postDelayed(finishReset, isCropped() ? 1_500 : 150);
+        if (wire == expectedRegion && (holdSnapshot || deferredSharpZoom != null)) {
+            endTransitionAfter(150);
+        } else if (holdSnapshot && expectedRegion == 0) {
+            endTransitionAfter(1_500);
         }
     }
 
@@ -101,12 +111,12 @@ final class VideoViewport extends FrameLayout {
         if (region == null) {
             boolean wasZoomed = isZoomed();
             deferredSharpZoom = null;
+            expectedRegion = 0;
             zoom.set(0, 0, 1, 1);
             if (wasZoomed && fullPicture != null) {
                 holdSnapshot = true;
-                removeCallbacks(finishReset);
                 // A cropped picture can still arrive after sending the reset.
-                postDelayed(finishReset, isCropped() ? 1_500 : 350);
+                endTransitionAfter(isCropped() ? 1_500 : 350);
             } else if (wasZoomed) clearSnapshot();
         } else {
             zoom.set(region);
@@ -132,6 +142,11 @@ final class VideoViewport extends FrameLayout {
                     return;
                 }
                 fullPicture = picture;
+                // The new buffer and its geometry reach the SurfaceView
+                // separately. Show the local crop until they agree.
+                holdSnapshot = true;
+                expectedRegion = ByteBuffer.wrap(encode(zoom)).getLong();
+                endTransitionAfter(1_500);
                 mask.invalidate();
                 ready.run();
             }, new Handler(Looper.getMainLooper()));
@@ -142,12 +157,18 @@ final class VideoViewport extends FrameLayout {
 
     void clearSnapshot() {
         snapshotRevision++;
-        removeCallbacks(finishReset);
+        removeCallbacks(finishTransition);
         deferredSharpZoom = null;
         holdSnapshot = false;
+        expectedRegion = 0;
         if (fullPicture == null) return;
         fullPicture = null;
         mask.invalidate();
+    }
+
+    private void endTransitionAfter(int milliseconds) {
+        removeCallbacks(finishTransition);
+        postDelayed(finishTransition, milliseconds);
     }
 
     float scrollScale() {
