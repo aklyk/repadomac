@@ -470,12 +470,26 @@ struct DisplayPicker: View {
                     DisplaySizeHelp(display: selectedDisplay, onModeChanged: { state.onDisplayModeChanged?($0) })
                 }
 
-            if !state.availableDisplays.contains(where: \.isVirtual) {
+            if state.creatingVirtualDisplay {
+                ProgressView("Creating virtual display…")
+                    .controlSize(.small)
+            } else {
                 Button("Add a virtual display…") {
-                    NSWorkspace.shared.open(setupGuide)
+                    if BetterDisplayIntegration.executable == nil {
+                        NSWorkspace.shared.open(setupGuide)
+                    } else {
+                        state.onAddVirtualDisplay?()
+                    }
                 }
                 .controlSize(.small)
-                .help("Open the BetterDisplay setup guide")
+            }
+
+            if state.virtualDisplayCreationFailed {
+                Text("BetterDisplay could not create a connected screen.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Link("Open setup guide", destination: setupGuide)
+                    .font(.caption)
             }
         }
     }

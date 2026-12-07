@@ -101,6 +101,31 @@ final class Engine {
         if server != nil && selectedDisplay?.id == id { requestRecovery("display mode changed") }
     }
 
+    func addVirtualDisplay() async {
+        guard let state, !state.creatingVirtualDisplay, let executable = BetterDisplayIntegration.executable
+        else { return }
+        let tabletID = state.selectedTabletID
+        state.creatingVirtualDisplay = true
+        state.virtualDisplayCreationFailed = false
+        defer { state.creatingVirtualDisplay = false }
+
+        guard let id = await Task.detached(operation: {
+            BetterDisplayIntegration.createDisplay(using: executable)
+        }).value else {
+            state.virtualDisplayCreationFailed = true
+            return
+        }
+
+        await refreshDisplayList()
+        if let tabletID {
+            if let session = tablets[tabletID] {
+                session.host.selectDisplayFromMac(id)
+            } else if Settings.shared.h264Key(for: tabletID) != nil {
+                Settings.shared.storeH264Display(H264DisplayPreference(id: id), for: tabletID)
+            }
+        }
+    }
+
     private func publishDisplayList(_ displays: [SCDisplay]) {
         state?.availableDisplays = displays.map { d in
             AppState.DisplayInfo(

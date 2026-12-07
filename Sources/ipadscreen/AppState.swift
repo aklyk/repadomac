@@ -104,6 +104,8 @@ final class AppState: ObservableObject {
     // Display selection
     @Published var availableDisplays: [DisplayInfo] = []
     @Published var selectedDisplayID: UInt32 = 0
+    @Published var creatingVirtualDisplay = false
+    @Published var virtualDisplayCreationFailed = false
 
     func chooseDisplay(_ id: UInt32) {
         guard selectedDisplayID != id || waitingForTabletDisplay else { return }
@@ -134,6 +136,7 @@ final class AppState: ObservableObject {
     var onScaleChanged: (() -> Void)?
     var onDisplayChanged: ((UInt32) -> Void)?
     var onDisplayModeChanged: ((UInt32) -> Void)?
+    var onAddVirtualDisplay: (() -> Void)?
     var onConnectionModeChanged: (() -> Void)?
     var onStartStop: ((Bool) -> Void)?
     var onRegenerateCode: (() -> Void)?

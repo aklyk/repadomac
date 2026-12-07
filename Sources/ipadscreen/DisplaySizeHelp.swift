@@ -11,7 +11,7 @@ struct DisplaySizeHelp: View {
 
     private var betterDisplay: URL? {
         guard display?.isVirtual == true else { return nil }
-        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: "pro.betterdisplay.BetterDisplay")
+        return BetterDisplayIntegration.executable
     }
 
     var body: some View {
@@ -20,12 +20,18 @@ struct DisplaySizeHelp: View {
                 .font(.headline)
 
             HStack(alignment: .top, spacing: 12) {
-                if let larger = choices.first, let roomier = choices.last, choices.count == 2 {
-                    modeButton("Larger text", mode: larger, desktopWidth: 1280 * CGFloat(larger.width) / CGFloat(roomier.width))
-                    modeButton("More room for windows", mode: roomier, desktopWidth: 1280)
+                if let larger = choices.first, let roomier = choices.last, choices.count >= 2 {
+                    let scale = 1280 / CGFloat(roomier.width)
+                    modeButton("Larger text", mode: larger, desktopWidth: CGFloat(larger.width) * scale)
+                    if choices.count == 3 {
+                        let balanced = choices[1]
+                        modeButton("Balanced", mode: balanced, desktopWidth: CGFloat(balanced.width) * scale)
+                    }
+                    modeButton("More room", mode: roomier, desktopWidth: 1280)
                 } else {
                     example("Larger text", desktopWidth: 960, mode: nil)
-                    example("More room for windows", desktopWidth: 1280, mode: nil)
+                    example("Balanced", desktopWidth: 1120, mode: nil)
+                    example("More room", desktopWidth: 1280, mode: nil)
                 }
             }
 
@@ -35,7 +41,7 @@ struct DisplaySizeHelp: View {
             } else if changeFailed {
                 Text("BetterDisplay could not apply this mode. Try choosing it from the BetterDisplay menu.")
                     .foregroundStyle(.secondary)
-            } else if choices.count == 2 {
+            } else if choices.count >= 2 {
                 Text("Choose a preview to change the virtual screen.")
                     .foregroundStyle(.secondary)
             } else if betterDisplay != nil {
@@ -54,7 +60,7 @@ struct DisplaySizeHelp: View {
                 dismiss()
             }
         }
-        .frame(width: 364)
+        .frame(width: 486)
         .padding(16)
         .task(id: display?.id) {
             guard betterDisplay != nil, let id = display?.id, CGDisplayVendorNumber(id) == 0x0896 else {
@@ -101,7 +107,7 @@ struct DisplaySizeHelp: View {
 
     private func apply(_ mode: DisplaySizeMode) {
         guard !applyingMode, currentMode != mode, let id = display?.id,
-              let bundle = betterDisplay.flatMap(Bundle.init(url:)), let executable = bundle.executableURL else { return }
+              let executable = betterDisplay else { return }
         applyingMode = true
         changeFailed = false
         Task {
@@ -144,29 +150,27 @@ private struct DisplaySizeMode: Equatable, Sendable {
                 $0.refreshRate == current.refreshRate && $0.width * current.height == $0.height * current.width
         }
         let sorted = Dictionary(grouping: modes, by: \.width).values.compactMap(\.first).sorted { $0.width < $1.width }
-        guard let larger = sorted.dropLast().min(by: { abs($0.width - 960) < abs($1.width - 960) }),
-              let roomier = sorted.filter({ $0.width > larger.width }).min(by: {
+        let middleCount = sorted.count >= 3 ? 1 : 0
+        guard let larger = sorted.dropLast(1 + middleCount).min(by: { abs($0.width - 960) < abs($1.width - 960) }),
+              let roomier = sorted.filter({ $0.width > larger.width }).dropFirst(middleCount).min(by: {
                   abs($0.width - 1280) < abs($1.width - 1280)
               })
         else { return [] }
+        let midpoint = (larger.width + roomier.width) / 2
+        let intermediate = sorted.filter { $0.width > larger.width && $0.width < roomier.width }
+        let balanced = intermediate.first { $0.width == 1024 }
+            ?? intermediate.min { abs($0.width - midpoint) < abs($1.width - midpoint) }
+        if let balanced {
+            return [larger, balanced, roomier]
+        }
         return [larger, roomier]
     }
 
     func apply(to id: CGDirectDisplayID, using executable: URL) -> Bool {
         guard CGDisplayIsActive(id) != 0, CGDisplayVendorNumber(id) == 0x0896 else { return false }
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = ["set", "-displayID=\(id)", "-resolution=\(width)x\(height)", "-hiDPI=\(hiDPI ? "on" : "off")"]
-        if refreshRate > 0 { process.arguments?.append("-refreshRate=\(refreshRate)") }
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return false
-        }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return false }
+        var arguments = ["set", "-displayID=\(id)", "-resolution=\(width)x\(height)", "-hiDPI=\(hiDPI ? "on" : "off")"]
+        if refreshRate > 0 { arguments.append("-refreshRate=\(refreshRate)") }
+        guard BetterDisplayIntegration.run(arguments, using: executable) != nil else { return false }
         for _ in 0..<12 {
             if CGDisplayCopyDisplayMode(id).map(Self.init) == self { return true }
             Thread.sleep(forTimeInterval: 0.05)

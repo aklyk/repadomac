@@ -394,6 +394,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onDisplayModeChanged = { [weak self] id in
             Task { @MainActor in await self?.engine.refreshDisplayMode(id) }
         }
+        state.onAddVirtualDisplay = { [weak self] in
+            Task { @MainActor in await self?.engine.addVirtualDisplay() }
+        }
         state.onConnectionModeChanged = { [weak self] in
             Task { @MainActor in await self?.engine.applyConnectionMode() }
         }

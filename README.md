@@ -102,17 +102,24 @@ also switch displays from the radial menu on each tablet.
 
 ### Extend your desktop
 
-Click **Add a virtual display…** in the Mac app and follow the
-[BetterDisplay setup guide](assets/repadomac/Extend-your-desktop.pdf).
-Select the new screen under **Display source** on the Mac or from the
-tablet's radial menu. A 1024×768 display matches the iPad mini 1 panel.
-For the Mi Pad, use 2048×1536 if you want to fill the panel over USB.
-At 100% resolution scale, HiDPI virtual screens use their available pixels
-up to the tablet's stream limit.
+Click **Add a virtual display…** under **Display source** at any time.
+With BetterDisplay installed, RePadoMac creates a 4:3 HiDPI screen and uses
+it for the selected tablet. You can also create a screen before connecting
+a tablet and choose it later. The
+[BetterDisplay setup guide](assets/repadomac/Extend-your-desktop.pdf) covers
+installation and manual setup.
 
-Open **Text and window size…** under **Display source** for an illustrated
-comparison of larger text and more desktop space. When BetterDisplay offers
-compatible modes for the selected virtual screen, click a preview to apply it.
+The new screen starts with a 1024×768-point desktop. At 100% resolution
+scale it can fill the iPad mini's 1024×768 panel and the Mi Pad's
+2048×1536 panel over USB.
+
+Open **Text and window size…** under **Display source** to compare larger
+text, a balanced layout and more room for windows. Click a preview to apply
+that mode when it is available for the selected BetterDisplay virtual screen.
+
+| Add a virtual display | Choose the size of text and windows |
+| --- | --- |
+| <img src="assets/repadomac/screenshots/repadomac-add-display.png" width="520" alt="The RePadoMac window showing a newly created virtual display and the Add a virtual display button"> | <img src="assets/repadomac/screenshots/repadomac-text-size.png" width="520" alt="Three clickable previews for larger text, a balanced layout and more room for windows"> |
 
 ### Resume after sleep or lock
 
