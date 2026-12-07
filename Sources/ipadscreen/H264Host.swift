@@ -12,14 +12,23 @@ struct H264HostError: LocalizedError {
 final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private struct CaptureSource {
         let display: SCDisplay
+        let filter: SCContentFilter
         let width: Int
         let height: Int
 
+        @MainActor
         init(_ display: SCDisplay, scale: Double, maximum: CGSize) {
             self.display = display
-            let clamped = min(scale, maximum.width / Double(display.width), maximum.height / Double(display.height))
-            width = max(2, evenDimension(Double(display.width) * clamped))
-            height = max(2, evenDimension(Double(display.height) * clamped))
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            self.filter = filter
+            // A HiDPI virtual screen can have enough backing pixels to fill
+            // the tablet even when its logical size is smaller.
+            let backingScale = isVirtualDisplay(display) ? max(1, Double(filter.pointPixelScale)) : 1
+            let sourceWidth = Double(display.width) * backingScale
+            let sourceHeight = Double(display.height) * backingScale
+            let clamped = min(scale, maximum.width / sourceWidth, maximum.height / sourceHeight)
+            width = max(2, evenDimension(sourceWidth * clamped))
+            height = max(2, evenDimension(sourceHeight * clamped))
         }
 
         var size: CGSize { CGSize(width: width, height: height) }
@@ -57,7 +66,6 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private var source: CaptureSource
     private let maxVideoSize: CGSize
-    private var captureScale: Double
     private let androidStream: AndroidStreamProfile?
     private let androidMode: Bool
     private var usesAndroid: Bool { androidMode || androidStream != nil }
@@ -158,7 +166,6 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             : CGSize(width: 1024, height: 768)
         let maximum = androidStream?.maxVideoSize ?? platformSize
         maxVideoSize = maximum
-        captureScale = scale
         source = CaptureSource(display, scale: scale, maximum: maximum)
         self.client = client
         self.androidStream = androidStream
@@ -240,6 +247,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Prepare capture before retiring the old source. Transport, pairing, and
     /// clipboard state belong to the host and stay live throughout the switch.
+    @MainActor
     func switchDisplay(_ display: SCDisplay, scale: Double, virtualDisplayID: CGDirectDisplayID?,
                        request: UInt) async throws -> CGSize {
         let next = CaptureSource(display, scale: scale, maximum: maxVideoSize)
@@ -277,7 +285,6 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
                 let previous = capture
                 capture = candidate
-                captureScale = scale
                 configuredFPS = pending.fps
                 configuredSize = next.size
                 configuredAudio = false
@@ -579,7 +586,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func makeCapture(for source: CaptureSource, fps: Int) -> SCStream {
-        SCStream(filter: SCContentFilter(display: source.display, excludingWindows: []),
+        SCStream(filter: source.filter,
                  configuration: configuration(for: source, fps: fps), delegate: self)
     }
 

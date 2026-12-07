@@ -1,40 +1,24 @@
 <h1><img src="assets/repadomac/mac.png" alt="RePadoMac icon" width="64" align="absmiddle"> RePadoMac</h1>
 
-**Turn a jailbroken iOS 6 iPad or a Xiaomi Mi Pad 1 into a second Mac display you can control by touch.**
+Use a jailbroken iPad or a Xiaomi Mi Pad 1 to mirror your Mac, extend its
+desktop, or control it by touch. One Mac app can stream to several tablets
+at once over USB and encrypted Wi-Fi.
 
-RePadoMac uses hardware H.264 decoding on the iPad. Extend your Mac desktop
-onto the tablet, or use the same tablet to view and control the MacBook screen
-from across the room.
+## Get started
 
-The [Android setup guide](android/README.md) covers the Xiaomi Mi Pad 1.
-Choose the tablet in the same Mac app to use USB or encrypted Wi-Fi.
+1. [Install RePadoMac on a Mac](#mac-app) running macOS 14 or later.
+2. Install the viewer for your tablet.
 
-- **Up to 60 FPS over USB.** Use a 1024×768 virtual display at the iPad mini's native resolution.
-- **Automatic Wi-Fi fallback.** Pair once over USB. Unplugging the cable switches
-  to encrypted Wi-Fi and applies its own FPS limit and bitrate. Plugging it back
-  in returns to USB.
-- **Mirror or extend your desktop.** RePadoMac mirrors the main Mac screen when
-  you're setting up with one screen. Add a virtual display for an extended
-  desktop, or switch between connected screens from the iPad.
-- **Zoom into a region.** Choose the magnifying glass and drag a rectangle on the
-  iPad. Touch continues to control the corresponding part of the Mac display.
-- **Adjust two-finger scrolling.** Set scroll sensitivity and optional
-  acceleration on the iPad.
-- **Touch and type on the Mac.** The native iPad keyboard opens when you tap a
-  supported text field. If a field would be covered, the iPad pans the video
-  just enough to keep it visible. The menu also opens the keyboard directly.
-- **Stream Mac system audio.** Turn sound on or off from either device over
-  USB or encrypted Wi-Fi during an active session.
-- **Follow MacBook brightness.** Sync the iPad backlight in extended or mirror
-  mode, with an optional calibration to match how the panels look.
-- **Share text between devices.** Clipboard sync works in both directions and
-  can be turned off in the Mac app.
-- **See iPad battery status in the Mac menu bar.** The tablet icon shows the
-  battery level and a lightning bolt when connected to power. Click the icon
-  and turn on **Show iPad Battery Percentage** to display the number. The
-  percentage is off by default.
+   | Tablet | Requirements | Guide |
+   | --- | --- | --- |
+   | iPad mini 1 and other ARMv7 iPads | Jailbroken iOS 6 | [Install the iPad app](#ipad-app) |
+   | Xiaomi Mi Pad 1 | Android 8 or later and USB debugging. Tested on Android 9. | [Install the Android app](android/README.md#set-up-the-mac-and-tablet) |
 
-[Screenshots](#screenshots) · [Build and install](#build-and-install) · [First connection](#first-connection) · [Controls](#controls) · [Region Zoom](#region-zoom) · [System audio](#system-audio) · [Brightness](#brightness)
+3. [Connect the tablet by USB](#first-connection). RePadoMac mirrors the
+   main Mac screen on the first connection. To add desktop space, set up
+   a [virtual display](#extend-your-desktop).
+
+[Controls](#controls) · [Multiple tablets](#connect-multiple-tablets) · [Bitrate](#connection-settings) · [Measured performance](#measured-ipad-performance)
 
 ## Screenshots
 
@@ -44,63 +28,40 @@ Choose the tablet in the same Mac app to use USB or encrypted Wi-Fi.
 | --- | --- |
 | <img src="assets/repadomac/screenshots/repadomac-mac-window.png" width="640" alt="RePadoMac Mac window with the built-in display selected and the Add a virtual display button"> | <img src="assets/repadomac/screenshots/repadomac-menu-bar.png" width="250" alt="RePadoMac menu bar panel with the iPad battery and virtual display selected"> |
 
-## Measured performance
-
-Tested on an iPad mini 1 LTE (iPad2,7) with iOS 6.1.3 and an Intel MacBook Pro
-with macOS Sequoia.
-
-| Source over USB | Video resolution | Median rendered FPS |
-| --- | ---: | ---: |
-| BetterDisplay virtual screen | 1024×768 | 60 |
-| Built-in MacBook screen | 1024×640 | 60 |
-
-A follow-up USB run with the current viewer showed the full 1024×768 virtual
-display at a median of 59 FPS with zero decode errors.
-
-Switching sources took **0.35–0.49 seconds** from lifting a finger in the menu
-to the first new frame on the iPad in USB and Wi-Fi tests. The Mac scales the
-captured MacBook image for transmission, preserving its 16:10 aspect ratio.
-Static content produces fewer frames.
-
-## Requirements
-
-- A Mac running macOS 14 or later and a jailbroken ARMv7 iPad running iOS 6.
-- Screen Recording permission on the Mac for capture, plus Accessibility
-  permission for touch, gestures and keyboard control.
-- A USB data cable and `iproxy` from Homebrew's `libusbmuxd` formula.
-- For an extended desktop, a virtual display app such as
-  [BetterDisplay](https://betterdisplay.pro/).
-
 ## Build and install
 
-Clone `https://github.com/aklyk/repadomac.git` and run the commands from its root.
-The source builds use Xcode. The iPad build also needs an iPhoneOS 6.1 SDK and
-an Xcode toolchain that provides `xcrun -f ld-classic`.
+Clone `https://github.com/aklyk/repadomac.git` and run the commands below
+from its root.
 
 ### Mac app
 
+With Xcode installed, build and copy the app to Applications.
+
 ```sh
-brew install libusbmuxd
-brew install --cask betterdisplay
 ./package.sh --adhoc --native
 ditto build/RePadoMac.app /Applications/RePadoMac.app
 ```
 
-Omit `--native` for a universal Intel and Apple Silicon build. Open
-**RePadoMac** from Applications. Approve the locally signed build in
-Privacy & Security if macOS prompts, then grant the permissions above.
-When upgrading from 0.4.0, quit the old `iPadScreen H.264.app` and move it out
-of Applications before copying the new bundle.
+Omit `--native` to build for both Intel and Apple Silicon. Open RePadoMac
+from Applications. If macOS prompts, approve the locally signed app in
+Privacy & Security. Grant Screen Recording for video and Accessibility
+for touch, gestures and keyboard control.
 
-If macOS blocks touch input after an update, click **Open Accessibility
-Settings…** in the RePadoMac window or menu bar panel. In Accessibility,
-select the existing RePadoMac entry and remove it with **−**. Then use **+**
-to add RePadoMac from **Applications** and turn access on.
+When upgrading from 0.4.0, quit the old `iPadScreen H.264.app` and move it
+out of Applications before copying the new bundle.
+
+If touch stops working after an update, click **Open Accessibility
+Settings…** in the Mac app. Remove the existing RePadoMac entry with **−**,
+then use **+** to add it back from Applications and turn access on.
 
 ### iPad app
 
+The iPad build needs an iPhoneOS 6.1 SDK and an Xcode toolchain that provides
+`xcrun -f ld-classic`. The Mac uses `iproxy` for USB pairing and
+`idevice_id` to find attached iPads. Use `ldid` to sign the iPad executable.
+
 ```sh
-brew install ldid
+brew install libusbmuxd libimobiledevice ldid
 tools/build-ios.sh /path/to/iPhoneOS6.1.sdk
 ldid -S build/ios/RePadoMac.app/iPadScreenH264
 tools/package-ios.sh build/ios/RePadoMac.app
@@ -108,37 +69,57 @@ tools/package-ios.sh build/ios/RePadoMac.app
 
 Install the generated `build/release/RePadoMac-*-iphoneos-arm.deb` on the
 jailbroken iPad with your package manager or `dpkg -i` over SSH. If the icon
-needs refreshing, run `su mobile -c /usr/bin/uicache` on the iPad. Open
-**RePadoMac** on its Home Screen.
+needs refreshing, run `su mobile -c /usr/bin/uicache` on the iPad.
+
+### Android app
+
+Follow the [Mi Pad setup guide](android/README.md#set-up-the-mac-and-tablet)
+to install ADB and build the APK.
 
 ## First connection
 
-1. In the Mac app, select **H.264** and **USB first**. Start streaming.
-2. Open RePadoMac on a tablet and connect its USB cable. Pair each tablet
-   this way once to use encrypted Wi-Fi. Both devices need to be on a network
-   that lets them reach each other for wireless streaming.
+1. Open RePadoMac on the Mac. Select **H.264** and **USB first**, then click
+   **Start** if the stream is stopped.
+2. Open RePadoMac on the tablet and connect a USB data cable. The tablet
+   shows the main Mac screen, and the Mac shows **Wi-Fi paired**.
+3. For wireless use, put the Mac and tablet on the same reachable network
+   and unplug the cable. With **USB first** enabled, the tablet returns
+   to USB when you reconnect it.
 
-One Mac app can stream to multiple iPads and Android tablets at the same
-time over USB or encrypted Wi-Fi. When several are connected, the Mac's
-**Tablet** picker selects whose display, connection and bitrate settings
-you want to edit. Each tablet can display a different screen, or several
-can mirror the same screen. Each stream has its own encoder and bandwidth.
+Select **Wi-Fi** on the Mac to stay wireless with the cable attached.
+If discovery fails, enter the Mac's IP address in the tablet settings.
 
-The first USB connection mirrors the main Mac screen. Each tablet remembers
-its last selected screen and can switch between all available displays.
-When no virtual display is available, **Add a virtual display…** opens the
+### Connect multiple tablets
+
+Open the viewer on each tablet and pair it once over USB. Tablets can use
+USB and Wi-Fi at the same time. Each tablet remembers its own display and
+bitrate. Several tablets can mirror the same screen or show different
+displays.
+
+When several tablets are connected, use **Tablet** in the Mac app to select
+whose display, connection and bitrate settings you want to edit. You can
+also switch displays from the radial menu on each tablet.
+
+### Extend your desktop
+
+Click **Add a virtual display…** in the Mac app and follow the
 [BetterDisplay setup guide](assets/repadomac/Extend-your-desktop.pdf).
+Select the new screen under **Display source** on the Mac or from the
+tablet's radial menu. A 1024×768 display matches the iPad mini 1 panel.
+For the Mi Pad, use 2048×1536 if you want to fill the panel over USB.
+At 100% resolution scale, HiDPI virtual screens use their available pixels
+up to the tablet's stream limit.
 
-Select **Wi-Fi** to stay wireless while the cable is connected. If Bonjour
-doesn't find the Mac, enter its IP address in the iPad settings.
+### Resume after sleep or lock
 
-After the Mac sleeps or locks, the iPad shows a waiting message. Streaming
-resumes automatically when the Mac is awake and unlocked and the selected
-display is available. If the tablet's saved display is unavailable,
-RePadoMac waits for it to return. Tap **Open Mac Screen** to switch to
-the main display immediately.
+Streaming resumes when the Mac is awake and unlocked and the selected
+display is available. If a saved display is unavailable, the tablet waits
+for it to return. Tap **Open Mac Screen** to switch to the main display.
 
 ## Controls
+
+These controls are shown for iPad. See the [Android controls](android/README.md#displays-and-controls)
+for the Mi Pad.
 
 Swipe inward from the left or right edge, slide to a menu sector, and release.
 Return to the centre before releasing to cancel. Both edges offer the same
@@ -230,23 +211,55 @@ controls are available for native H.264 over USB or encrypted Wi-Fi.
 
 ## Connection settings
 
+Choose an available preset on the Mac or in the tablet's **USB bitrate**
+or **Wi-Fi bitrate** row. Changes apply while streaming and appear on both
+devices. USB and Wi-Fi presets are saved separately for each tablet.
+
+### iPad
+
 | Link | Default FPS limit | Default bitrate | Bitrate presets |
 | --- | ---: | ---: | --- |
 | USB | 60 | 4 Mbps | 1.5, 2.6, 4, 6, 8, 12 Mbps |
 | Wi-Fi | 30 | 2.6 Mbps | 0.8, 1.5, 2.6, 3.2, 4, 6, 8, 12 Mbps |
 
-Both links offer FPS limits of 15, 24, 30, 45 and 60. Change the encoder's
-target bitrate on the Mac or tap **USB bitrate** or **Wi-Fi bitrate** in the
-tablet's settings. Changes apply while streaming and appear on both devices.
-RePadoMac saves the USB and Wi-Fi presets separately for each tablet.
-The iPad settings panel also shows rendered FPS and decode time.
+Both links offer FPS limits of 15, 24, 30, 45 and 60. The iPad's settings
+panel shows rendered FPS and decode time.
+
+### Xiaomi Mi Pad 1
+
+USB streams at a target of 30 Mbps with frames up to 2048×1536. Wi-Fi offers
+12, 16 and 20 Mbps with frames up to 1600×1200. See the [Android guide](android/README.md)
+for connection controls and performance.
+
+## Measured iPad performance
+
+Tested on an iPad mini 1 LTE (iPad2,7) with iOS 6.1.3 and an Intel MacBook Pro
+with macOS Sequoia.
+
+| Source over USB | Video resolution | Median rendered FPS |
+| --- | ---: | ---: |
+| BetterDisplay virtual screen | 1024×768 | 60 |
+| Built-in MacBook screen | 1024×640 | 60 |
+
+A follow-up USB run showed the full 1024×768 virtual display at a median
+of 59 FPS with zero decode errors.
+
+Switching sources took **0.35–0.49 seconds** from lifting a finger in the menu
+to the first new frame on the iPad in USB and Wi-Fi tests. The Mac scales the
+captured MacBook image for transmission, preserving its 16:10 aspect ratio.
+Static content produces fewer frames.
+
+See the [Mi Pad measurements](android/README.md#measure-performance) for Android.
 
 ## Wire protocol
 
+<details>
+<summary>H.264 transport and control records</summary>
+
 The H.264 host captures with ScreenCaptureKit and encodes with VideoToolbox.
 The iOS 6 client displays hardware-decoded NV12 frames through OpenGL ES. The
-transport uses type-and-length records, with a one-time USB pairing key
-authenticating Wi-Fi connections. Wireless records are encrypted and
+transport uses type-and-length records. The key exchanged during USB pairing
+authenticates Wi-Fi connections. Wireless records are encrypted and
 authenticated with AES-CBC and HMAC-SHA256.
 
 - **Audio.** The iPad sends an empty `a` record to request the current audio
@@ -291,6 +304,9 @@ attached device. **Forget** clears the selected tablet's pairing and
 profiles, or all pairings when no tablet is connected. Reconnect over the
 cable to pair again.
 [Host transport](Sources/ipadscreen/H264Transport.swift) · [Packet framing and encryption](Sources/ipadscreen/H264Channel.swift)
+
+
+</details>
 
 ## JPEG / Safari fallback
 
