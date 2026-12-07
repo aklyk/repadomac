@@ -38,6 +38,7 @@ enum RemoteControlRecord {
 }
 
 enum RemoteDisplaySource {
+    case main
     case virtual
     case builtIn
     case id(UInt32)

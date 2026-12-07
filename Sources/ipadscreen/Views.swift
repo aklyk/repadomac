@@ -289,6 +289,7 @@ struct StatusBadge: View {
         // "Stopped": this is where the user learns why it isn't running.
         if !state.statusText.isEmpty && !state.isRunning { return state.statusText }
         if !state.isRunning { return "Stopped" }
+        if state.waitingForTabletDisplay { return "Waiting for display…" }
         if state.clientCount == 0 { return "Waiting for \(state.tabletName)" }
         // USB selected but running over Wi-Fi: say so, rather than showing
         // a label that contradicts the picker.
@@ -526,19 +527,20 @@ struct H264BitrateControls: View {
                 LabeledContent("USB bitrate", value: "30 Mbps")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                bitrate("Wi-Fi bitrate", $state.androidWiFiBitrateKbps, presets: Settings.androidWiFiBitratePresets)
+                bitrate("Wi-Fi bitrate", link: .wifi, presets: Settings.androidWiFiBitratePresets)
             } else {
-                bitrate("USB bitrate", $state.usbBitrateKbps, presets: Settings.usbBitratePresets)
-                bitrate("Wi-Fi bitrate", $state.wifiBitrateKbps, presets: Settings.wifiBitratePresets)
+                bitrate("USB bitrate", link: .usb, presets: Settings.usbBitratePresets)
+                bitrate("Wi-Fi bitrate", link: .wifi, presets: Settings.wifiBitratePresets)
             }
         }
     }
 
-    private func bitrate(_ title: LocalizedStringKey, _ kbps: Binding<Int>, presets: [Int]) -> some View {
+    private func bitrate(_ title: LocalizedStringKey, link: AppState.Connection, presets: [Int]) -> some View {
         HStack {
             Text(title).font(.system(size: 11)).foregroundStyle(.secondary)
             Spacer()
-            Picker(title, selection: kbps) {
+            Picker(title, selection: Binding(get: { state.h264Bitrates[link] },
+                                             set: { state.onBitrateChanged?(link, $0) })) {
                 ForEach(presets, id: \.self) { rate in
                     let value = Double(rate) / 1_000
                     let formatted = value.formatted(.number.precision(.fractionLength(0...1)))

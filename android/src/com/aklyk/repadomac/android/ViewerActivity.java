@@ -31,7 +31,7 @@ import java.util.List;
 import java.util.UUID;
 
 public final class ViewerActivity extends Activity implements SurfaceHolder.Callback {
-    private enum Page { CLOSED, SETTINGS, DISPLAYS, MAC_ADDRESS, BRIGHTNESS, SCROLLING }
+    private enum Page { CLOSED, SETTINGS, DISPLAYS, MAC_ADDRESS, BRIGHTNESS, SCROLLING, BITRATE }
     private static final String MANUAL_MAC_ADDRESS = "manualMacAddress";
     private static final String SCROLL_SENSITIVITY = "scrollSensitivity";
     private static final String SCROLL_ACCELERATION = "scrollAcceleration";
@@ -47,6 +47,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private TextView status;
     private TextView waitingDetail;
     private TextView reconnect;
+    private TextView openMacScreen;
     private TextView switchingDisplay;
     private TextView menuHint;
     private LinearLayout waiting;
@@ -61,6 +62,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private boolean videoReady;
     private boolean receivedVideo;
     private boolean disconnectedByUser;
+    private String connectionStatus = "Waiting for RePadoMac";
     private Switch settingsAudio;
     private TextView settingsStats;
     private TextView settingsDisplay;
@@ -122,7 +124,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         status.setGravity(Gravity.CENTER);
         status.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         status.setPadding(0, sheet.dp(16), 0, 0);
-        status.setText("Waiting for RePadoMac");
+        status.setText(connectionStatus);
         waiting.addView(status, new LinearLayout.LayoutParams(-2, -2));
         waitingDetail = new TextView(this);
         waitingDetail.setTextColor(0xffb7bec8);
@@ -134,6 +136,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         LinearLayout actions = new LinearLayout(this);
         reconnect = sheet.button("Reconnect", this::restartConnection);
         actions.addView(reconnect, new LinearLayout.LayoutParams(-2, -2));
+        openMacScreen = sheet.button("Open Mac Screen", features::openMacScreen);
+        actions.addView(openMacScreen, new LinearLayout.LayoutParams(-2, -2));
         actions.addView(sheet.button("Settings", this::showSettings), new LinearLayout.LayoutParams(-2, -2));
         waiting.addView(actions, new LinearLayout.LayoutParams(-2, -2));
         content.addView(waiting, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
@@ -218,7 +222,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         } else {
             disconnectedByUser = true;
             stopViewer();
-            status.setText("Disconnected");
+            connectionStatus = "Disconnected";
             updateWaiting();
         }
     }
@@ -226,7 +230,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private void restartConnection() {
         disconnectedByUser = false;
         stopViewer();
-        status.setText("Connecting…");
+        connectionStatus = "Connecting…";
         updateWaiting();
         startViewer(viewport.holder());
     }
@@ -309,6 +313,12 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         settingsStats.setEllipsize(TextUtils.TruncateAt.END);
         updateConnectionSetting();
 
+        TabletFeatures.Bitrate bitrate = features.bitrate();
+        if (bitrate != null) {
+            if (bitrate.presets.isEmpty()) sheet.row(bitrate.title(), bitrateText(bitrate.current), null);
+            else sheet.row(bitrate.title(), bitrateText(bitrate.current) + " ›", this::showBitrate);
+        }
+
         sheet.row("Mac address", manualMacAddress == null ? "Automatic ›" : manualMacAddress + " ›",
             this::chooseMacAddress);
         sheet.row("Reconnect", "", this::restartConnection);
@@ -329,7 +339,8 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private String connectionDetails() {
-        return videoReady && !metrics.isEmpty() ? metrics : status.getText().toString();
+        if (features.waitingForSavedDisplay()) return "Waiting for display…";
+        return videoReady && !metrics.isEmpty() ? metrics : connectionStatus;
     }
 
     private void updateConnectionSetting() {
@@ -362,11 +373,12 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void updateDisplaySetting() {
         if (settingsDisplay == null) return;
-        String name = "Waiting";
+        boolean waiting = features.waitingForSavedDisplay();
+        String name = waiting ? "Waiting for display…" : "Waiting";
         for (TabletFeatures.Display display : features.displays()) {
-            if (display.id == features.selectedDisplay()) name = display.name;
+            if (!waiting && display.id == features.selectedDisplay()) name = display.name;
         }
-        boolean available = !features.displays().isEmpty() && !features.waitingForDisplay();
+        boolean available = !features.displays().isEmpty() && (!features.waitingForDisplay() || waiting);
         settingsDisplay.setText(available ? name + " ›" : name);
         View row = (View) settingsDisplay.getParent();
         row.setEnabled(available);
@@ -410,7 +422,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         if (displays.isEmpty()) sheet.detail("Waiting for the Mac to report its displays.");
         for (TabletFeatures.Display display : displays) {
             String name = display.name + (display.extended ? " · Extended" : "");
-            sheet.row(name, display.id == features.selectedDisplay() ? "✓" : "", () -> {
+            sheet.row(name, !features.waitingForSavedDisplay() && display.id == features.selectedDisplay() ? "✓" : "", () -> {
                 selectDisplay(display.id);
                 showSettings();
             });
@@ -418,11 +430,30 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void selectDisplay(int id) {
-        if (id == 0 || id == features.selectedDisplay() || features.waitingForDisplay()) return;
+        if (id == 0 || (!features.waitingForSavedDisplay() &&
+                (id == features.selectedDisplay() || features.waitingForDisplay()))) return;
         resetZoom(true);
         keyboard.reset();
         features.selectDisplay(id);
         updateInputReady();
+    }
+
+    private static String bitrateText(int kbps) {
+        return kbps % 1000 == 0 ? (kbps / 1000) + " Mbps" :
+            String.format(Locale.US, "%s Mbps", kbps / 1000.0);
+    }
+
+    private void showBitrate() {
+        TabletFeatures.Bitrate bitrate = features.bitrate();
+        if (bitrate == null || bitrate.presets.isEmpty()) {
+            showSettings();
+            return;
+        }
+        openPage(Page.BITRATE, bitrate.title());
+        for (int preset : bitrate.presets) {
+            sheet.row(bitrateText(preset), preset == bitrate.current ? "✓" : "",
+                      () -> features.setBitrate(bitrate.link, preset));
+        }
     }
 
     private void showBrightness() {
@@ -532,7 +563,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 runOnUiThread(() -> {
                     if (surfaceGeneration != generation) return;
                     waitingForVideo();
-                    status.setText(receivedVideo ? "Reconnecting…" : message);
+                    connectionStatus = receivedVideo ? "Reconnecting…" : message;
                     updateWaiting();
                     updateConnectionSetting();
                 });
@@ -552,6 +583,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                         updateInputReady();
                     }
                     if (type == 'M') updateConnectionSetting();
+                    if (type == 'b') {
+                        if (page == Page.SETTINGS) showSettings();
+                        else if (page == Page.BITRATE) showBitrate();
+                    }
                     if (type == 'D') {
                         updateDisplaySetting();
                         if (page == Page.DISPLAYS) showDisplays();
@@ -613,32 +648,41 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void waitingForVideo() {
         videoReady = false;
+        boolean hadBitrate = features.bitrate() != null;
         metrics = "";
         resetZoom(false);
         viewport.setEncodedRegion(0);
         viewport.clearSnapshot();
         features.disconnected();
+        if (page == Page.BITRATE || (page == Page.SETTINGS && hadBitrate)) showSettings();
         updateAudioSetting();
         updateInputReady();
     }
 
     private void updateWaiting() {
-        waiting.setVisibility(videoReady ? View.GONE : View.VISIBLE);
-        reconnect.setVisibility(disconnectedByUser ? View.VISIBLE : View.GONE);
-        boolean needsPairing = !preferences.contains(StreamViewer.PAIRING_KEY);
-        waitingDetail.setVisibility(!disconnectedByUser && needsPairing ? View.VISIBLE : View.GONE);
-        if (needsPairing) {
+        boolean missing = features.waitingForSavedDisplay();
+        String title = missing ? "Waiting for display…" : connectionStatus;
+        if (!TextUtils.equals(status.getText(), title)) status.setText(title);
+        waiting.setVisibility(!videoReady || missing ? View.VISIBLE : View.GONE);
+        openMacScreen.setVisibility(missing ? View.VISIBLE : View.GONE);
+        reconnect.setVisibility(!missing && disconnectedByUser ? View.VISIBLE : View.GONE);
+        boolean needsPairing = !missing && !preferences.contains(StreamViewer.PAIRING_KEY);
+        waitingDetail.setVisibility(missing || (!disconnectedByUser && needsPairing) ? View.VISIBLE : View.GONE);
+        if (missing) {
+            waitingDetail.setText("Your last display is unavailable.");
+        } else if (needsPairing) {
             waitingDetail.setText("Open RePadoMac on the Mac, select Android and connect by USB to pair.");
         }
     }
 
     private void updateInputReady() {
         boolean ready = videoReady && !features.waitingForDisplay();
-        viewport.setStreamVisible(videoReady);
+        viewport.setStreamVisible(videoReady && !features.waitingForSavedDisplay());
         video.setInputReady(ready);
         keyboard.capabilities(ready && features.negotiated(), features.audioAvailable());
         updateWaiting();
-        switchingDisplay.setVisibility(videoReady && features.waitingForDisplay() ? View.VISIBLE : View.GONE);
+        switchingDisplay.setVisibility(videoReady && features.waitingForDisplay() &&
+                                       !features.waitingForSavedDisplay() ? View.VISIBLE : View.GONE);
         boolean hint = ready && !preferences.getBoolean(USED_RADIAL_MENU, false);
         if (hint && menuHint.getVisibility() != View.VISIBLE) content.postDelayed(hideHint, 7_000);
         if (!hint) content.removeCallbacks(hideHint);

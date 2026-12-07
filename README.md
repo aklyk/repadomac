@@ -118,8 +118,8 @@ needs refreshing, run `su mobile -c /usr/bin/uicache` on the iPad. Open
    after the first USB pairing. Both devices need to be on a network that
    lets them reach each other for wireless streaming.
 
-On the first connection, RePadoMac uses an available virtual display or mirrors
-the main Mac screen. Choose a different screen under **Display source**.
+The first USB connection mirrors the main Mac screen. Each tablet remembers
+its last selected screen and can switch between all available displays.
 When no virtual display is available, **Add a virtual display…** opens the
 [BetterDisplay setup guide](assets/repadomac/Extend-your-desktop.pdf).
 
@@ -128,8 +128,9 @@ doesn't find the Mac, enter its IP address in the iPad settings.
 
 After the Mac sleeps or locks, the iPad shows a waiting message. Streaming
 resumes automatically when the Mac is awake and unlocked and the selected
-display is available. If BetterDisplay is still starting, RePadoMac waits
-for the same display to return.
+display is available. If the tablet's saved display is unavailable,
+RePadoMac waits for it to return. Tap **Open Mac Screen** to switch to
+the main display immediately.
 
 ## Controls
 
@@ -228,9 +229,11 @@ controls are available for native H.264 over USB or encrypted Wi-Fi.
 | USB | 60 | 4 Mbps | 1.5, 2.6, 4, 6, 8, 12 Mbps |
 | Wi-Fi | 30 | 2.6 Mbps | 0.8, 1.5, 2.6, 3.2, 4, 6, 8, 12 Mbps |
 
-Both links offer FPS limits of 15, 24, 30, 45 and 60. Bitrates are average
-encoder targets and can be adjusted while streaming. The iPad settings panel
-shows rendered FPS, decode time and the active connection.
+Both links offer FPS limits of 15, 24, 30, 45 and 60. Change the encoder's
+target bitrate on the Mac or tap **USB bitrate** or **Wi-Fi bitrate** in the
+tablet's settings. Changes apply while streaming and appear on both devices.
+RePadoMac saves the USB and Wi-Fi presets separately for each tablet.
+The iPad settings panel also shows rendered FPS and decode time.
 
 ## Wire protocol
 
@@ -267,6 +270,14 @@ authenticated with AES-CBC and HMAC-SHA256.
   0 for other displays, 1 for the extended display, and 2 for mirroring. The
   high bit marks a one-time reply. A level of `0xffff` indicates an unavailable
   level or a mode outside the subscription.
+- **Bitrate.** The tablet sends an empty `b` record after negotiating
+  controls. The Mac replies with the active link (0 for USB or 1 for Wi-Fi),
+  the confirmed bitrate and any selectable presets. Bitrates are unsigned,
+  big-endian 16-bit values in kbps. To request a change, the tablet sends
+  the link byte and a preset. The Mac confirms the applied value in its reply.
+- **Saved display.** Bit 4 in the `d` flags indicates that the tablet's last
+  display is unavailable. The tablet can send `d` with a single byte of
+  value 2 to open the main Mac screen.
 
 Wi-Fi advertises `_ips-h264._tcp` on TCP port 19778. The USB tunnel binds to
 loopback on port 19777. The Mac's **Forget** button clears wireless pairing.

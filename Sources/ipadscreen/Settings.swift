@@ -43,6 +43,8 @@ final class Settings {
         static let showIPadBatteryPercentage = "showIPadBatteryPercentage"
         static let h264Devices = "h264Devices"
         static let h264AndroidDevices = "h264AndroidDevices"
+        static let h264TabletBitrates = "h264TabletBitrates"
+        static let h264TabletDisplays = "h264TabletDisplays"
         static let androidMode = "androidMode"
         static let androidUseUSB = "androidUseUSB"
         static let androidWiFiBitrate = "androidWiFiBitrateKbps"
@@ -214,6 +216,56 @@ final class Settings {
         read { defaults.stringArray(forKey: Key.h264AndroidDevices)?.contains(id) == true }
     }
 
+    static func h264BitratePresets(android: Bool, link: AppState.Connection) -> [Int] {
+        if android { return link == .usb ? [] : androidWiFiBitratePresets }
+        return link == .usb ? usbBitratePresets : wifiBitratePresets
+    }
+
+    func h264Bitrates(for id: String?, android: Bool) -> H264Bitrates {
+        read {
+            let entries = defaults.dictionary(forKey: Key.h264TabletBitrates) as? [String: [String: Int]]
+            let saved = id.flatMap { entries?[$0] }
+            let usb = android ? AndroidStreamProfile.usbBitrate / 1_000 : nearestBitrate(
+                saved?["usb"] ?? defaults.integer(forKey: Key.usbBitrate), in: Self.usbBitratePresets)
+            let wifiKey = android ? Key.androidWiFiBitrate : Key.wifiBitrate
+            let wifi = nearestBitrate(saved?["wifi"] ?? defaults.integer(forKey: wifiKey),
+                                      in: Self.h264BitratePresets(android: android, link: .wifi))
+            return H264Bitrates(usb: usb, wifi: wifi)
+        }
+    }
+
+    func storeH264Bitrate(_ rate: Int, for id: String?, android: Bool, link: AppState.Connection) {
+        guard Self.h264BitratePresets(android: android, link: link).contains(rate) else { return }
+        if let id {
+            write {
+                var entries = defaults.dictionary(forKey: Key.h264TabletBitrates) as? [String: [String: Int]] ?? [:]
+                entries[id, default: [:]][link == .usb ? "usb" : "wifi"] = rate
+                defaults.set(entries, forKey: Key.h264TabletBitrates)
+            }
+        } else if android {
+            androidWiFiBitrateKbps = rate
+        } else if link == .usb {
+            usbBitrateKbps = rate
+        } else {
+            wifiBitrateKbps = rate
+        }
+    }
+
+    func h264Display(for id: String) -> H264DisplayPreference? {
+        read {
+            let entries = defaults.dictionary(forKey: Key.h264TabletDisplays) as? [String: String]
+            return entries?[id].map(H264DisplayPreference.init(identifier:))
+        }
+    }
+
+    func storeH264Display(_ display: H264DisplayPreference, for id: String) {
+        write {
+            var entries = defaults.dictionary(forKey: Key.h264TabletDisplays) as? [String: String] ?? [:]
+            entries[id] = display.identifier
+            defaults.set(entries, forKey: Key.h264TabletDisplays)
+        }
+    }
+
     func storeH264Key(_ key: String, for id: String, android: Bool) {
         write {
             var devices = defaults.dictionary(forKey: Key.h264Devices) as? [String: String] ?? [:]
@@ -234,6 +286,10 @@ final class Settings {
                 androidDevices.contains($0.key) != android
             }
             defaults.set(devices, forKey: Key.h264Devices)
+            let bitrates = defaults.dictionary(forKey: Key.h264TabletBitrates) ?? [:]
+            defaults.set(bitrates.filter { devices[$0.key] != nil }, forKey: Key.h264TabletBitrates)
+            let displays = defaults.dictionary(forKey: Key.h264TabletDisplays) ?? [:]
+            defaults.set(displays.filter { devices[$0.key] != nil }, forKey: Key.h264TabletDisplays)
             if android { defaults.removeObject(forKey: Key.h264AndroidDevices) }
         }
     }

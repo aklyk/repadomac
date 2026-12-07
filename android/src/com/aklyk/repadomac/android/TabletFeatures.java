@@ -47,6 +47,20 @@ final class TabletFeatures {
         }
     }
 
+    static final class Bitrate {
+        final byte link;
+        final int current;
+        final List<Integer> presets;
+
+        Bitrate(byte link, int current, List<Integer> presets) {
+            this.link = link;
+            this.current = current;
+            this.presets = presets;
+        }
+
+        String title() { return link == 0 ? "USB bitrate" : "Wi-Fi bitrate"; }
+    }
+
     private final Activity activity;
     private final SharedPreferences preferences;
     private final RemoteInputView.Sender sender;
@@ -61,7 +75,8 @@ final class TabletFeatures {
     private boolean negotiated;
     private boolean audioAvailable;
     private boolean audioEnabled;
-    private boolean waitingForDisplay;
+    private boolean waitingForDisplay, waitingForSavedDisplay;
+    private Bitrate bitrate;
     private int capabilities;
     private int revision;
     private int presentedRevision;
@@ -99,7 +114,8 @@ final class TabletFeatures {
         capabilities = 0;
         audioAvailable = audioEnabled = false;
         revision = presentedRevision = 0;
-        waitingForDisplay = false;
+        waitingForDisplay = waitingForSavedDisplay = false;
+        bitrate = null;
         displays = Collections.emptyList();
         selectedDisplay = lastPhysicalDisplay = 0;
         macLevel = -1;
@@ -132,11 +148,22 @@ final class TabletFeatures {
             case 'D':
                 receiveDisplays(payload);
                 break;
+            case 'b':
+                if (payload.length < 3 || payload.length > 19 || (payload.length & 1) == 0) return;
+                ByteBuffer rates = ByteBuffer.wrap(payload);
+                byte link = rates.get();
+                if (link != 0 && link != 1) return;
+                int current = rates.getShort() & 65535;
+                List<Integer> presets = new ArrayList<>();
+                while (rates.hasRemaining()) presets.add(rates.getShort() & 65535);
+                bitrate = new Bitrate(link, current, presets);
+                break;
             case 'd':
                 if (payload.length != 5) return;
                 revision = ByteBuffer.wrap(payload, 1, 4).getInt();
-                waitingForDisplay = revision != 0 && revision != presentedRevision;
-                if ((payload[0] & 8) != 0) waitingForDisplay = false;
+                waitingForSavedDisplay = (payload[0] & 16) != 0;
+                waitingForDisplay = waitingForSavedDisplay ||
+                    ((payload[0] & 8) == 0 && revision != 0 && revision != presentedRevision);
                 applyBrightness();
                 break;
             case 'l':
@@ -155,6 +182,8 @@ final class TabletFeatures {
     boolean audioAvailable() { return audioAvailable; }
     boolean audioEnabled() { return audioEnabled; }
     boolean waitingForDisplay() { return waitingForDisplay; }
+    boolean waitingForSavedDisplay() { return waitingForSavedDisplay; }
+    Bitrate bitrate() { return bitrate; }
     List<Display> displays() { return displays; }
     int selectedDisplay() { return selectedDisplay; }
     int lastPhysicalDisplay() { return lastPhysicalDisplay; }
@@ -163,8 +192,17 @@ final class TabletFeatures {
         if (audioAvailable) sender.send('a', new byte[]{(byte) (enabled ? 1 : 0)});
     }
 
+    void setBitrate(byte link, int kbps) {
+        if (bitrate == null || bitrate.link != link || !bitrate.presets.contains(kbps)) return;
+        sender.send('b', ByteBuffer.allocate(3).put(link).putShort((short) kbps).array());
+    }
+
+    void openMacScreen() {
+        if (waitingForSavedDisplay) sender.send('d', new byte[]{2});
+    }
+
     void selectDisplay(int id) {
-        if (waitingForDisplay || id == selectedDisplay || id == 0) return;
+        if (id == 0 || (!waitingForSavedDisplay && (waitingForDisplay || id == selectedDisplay))) return;
         for (Display display : displays) {
             if (display.id == id) {
                 waitingForDisplay = true;
@@ -176,7 +214,7 @@ final class TabletFeatures {
 
     void displayPresented(int marker) {
         presentedRevision = marker;
-        if (marker == revision) {
+        if (marker == revision && !waitingForSavedDisplay) {
             waitingForDisplay = false;
             applyBrightness();
         }

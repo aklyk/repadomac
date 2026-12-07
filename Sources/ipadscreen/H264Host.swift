@@ -69,7 +69,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private let keyboard = RemoteKeyboard()
     private let clipboard: RemoteClipboard
     private var capture: SCStream?
-    private var androidLastImage: CVImageBuffer?
+    private var lastPicture: CVImageBuffer?
     private var androidIdleFrameCheck: DispatchWorkItem?
     private var androidLastScreenFrameAt = DispatchTime.now()
     private var androidIdleFramesRemaining = 0
@@ -95,7 +95,6 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var wifiFPS: Int
     private var appliedBitrate: Int?
     private var encoderUsesWiFi = false
-    private var bitrateUpdate: DispatchWorkItem?
     private var nextPictureTime = -Double.infinity
     private var clientReady = false
     private var stopped = false
@@ -103,7 +102,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var remoteControls = false
     private var extendedControls = false
     private var systemAudioEnabled = Settings.shared.systemAudioEnabled
-    private var wantsAudio: Bool { extendedControls && systemAudioEnabled }
+    private var wantsAudio: Bool { extendedControls && systemAudioEnabled && !waitingForTabletDisplay }
     private var virtualDisplayID: CGDirectDisplayID?
     private var displayControls = false
     private var displayListSubscribed = false
@@ -111,6 +110,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastPhysicalDisplayID: UInt32 = 0
     private var publishedDisplayList: RemoteDisplayList?
     private var changingDisplay = false
+    private let usesTabletDisplay: Bool
+    private var waitingForTabletDisplay = false
+    private var displayRequestID: UInt = 0
+    private var rememberDisplayRequest = false
     private var displayRevision: UInt32 = 0
     private var displayToPresent: UInt32 = 0
     private var publishedDisplayFlags: UInt8?
@@ -119,10 +122,11 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var brightnessReading = false
     private var brightnessSnapshot = false
     private var lastBrightness: Data?
-    private var inputBlocked: Bool { changingDisplay || displayToPresent != 0 }
+    private var inputBlocked: Bool { waitingForTabletDisplay || changingDisplay || displayToPresent != 0 }
     private var controlEpoch: UInt = 0
     private var focusRevision: UInt = 0
     private var transportInUse: AppState.Connection?
+    private var bitrateSubscribed = false
     private var lastSequence: UInt32 = 0
     private var unacknowledged = [UInt32]()
     private var inEncoder = 0
@@ -145,7 +149,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     var onBatteryStatus: ((IPadBatteryStatus?) -> Void)?
     var onModeRequest: ((Bool) -> Void)?
     var onSystemAudioChanged: ((Bool) -> Void)?
-    var onDisplayRequest: ((RemoteDisplaySource) -> Void)?
+    var onDisplayRequest: ((RemoteDisplaySource, UInt) -> Void)?
+    var onBitrates: ((H264Bitrates) -> Void)?
+    var onDisplayWaiting: ((Bool) -> Void)?
     var onStats: ((Double, Double, Double) -> Void)?
     var onError: ((String) -> Void)?
     var onCaptureStopped: ((Error) -> Void)?
@@ -153,7 +159,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     @MainActor
     init(display: SCDisplay, virtualDisplayID: CGDirectDisplayID?, scale: Double, fps: Int, wifiFPS: Int,
          usbPreferred: Bool, touchEnabled: Bool, device: String?, androidStream: AndroidStreamProfile? = nil,
-         androidMode: Bool = false, androidListenerPort: UInt16? = nil) {
+         androidMode: Bool = false, androidListenerPort: UInt16? = nil, usesTabletDisplay: Bool = true) {
         let platformSize = androidMode ? (usbPreferred ? AndroidStreamProfile.usbSize : AndroidStreamProfile.wifiSize)
             : CGSize(width: 1024, height: 768)
         let maximum = androidStream?.maxVideoSize ?? platformSize
@@ -162,6 +168,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         source = CaptureSource(display, scale: scale, maximum: maximum)
         self.androidStream = androidStream
         self.androidMode = androidMode
+        self.usesTabletDisplay = usesTabletDisplay && androidStream == nil
         self.virtualDisplayID = virtualDisplayID
         targetFPS = fps
         self.wifiFPS = wifiFPS
@@ -218,7 +225,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         let oldCapture = queue.sync {
             let oldCapture = capture
             capture = nil
-            androidLastImage = nil
+            lastPicture = nil
             if let encoder { VTCompressionSessionInvalidate(encoder) }
             encoder = nil
             return oldCapture
@@ -245,16 +252,19 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Prepare capture before retiring the old source. Transport, pairing, and
     /// clipboard state belong to the host and stay live throughout the switch.
-    func switchDisplay(_ display: SCDisplay, scale: Double, virtualDisplayID: CGDirectDisplayID?) async throws -> CGSize {
+    func switchDisplay(_ display: SCDisplay, scale: Double, virtualDisplayID: CGDirectDisplayID?,
+                       request: UInt) async throws -> CGSize {
         let next = CaptureSource(display, scale: scale, maximum: queue.sync { maxVideoSize })
         let candidate: SCStream? = try queue.sync {
-            guard !stopped, changingDisplay, pendingCapture == nil else {
+            guard !stopped, changingDisplay, request == displayRequestID, pendingCapture == nil else {
                 throw H264HostError("A display switch is unavailable.")
             }
             self.virtualDisplayID = virtualDisplayID
             if source.display.displayID == display.displayID, source.size == next.size {
-                changingDisplay = false
+                finishDisplaySelection(display.displayID)
                 publishDisplayState(force: true)
+                primePicture()
+                refreshCaptureConfiguration()
                 return nil
             }
             let stream = makeCapture(for: next, fps: captureFPS)
@@ -269,7 +279,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             try await candidate.startCapture()
             try await waitForPicture(from: candidate)
             previous = try queue.sync {
-                guard !stopped, let pending = pendingCapture, pending.stream === candidate else {
+                guard !stopped, request == displayRequestID, let pending = pendingCapture, pending.stream === candidate else {
                     throw H264HostError("The display switch ended with the stream.")
                 }
                 if let error = pending.error { throw error }
@@ -292,7 +302,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                 verifyRegionFrames = false
                 retriedRegionReset = false
                 source = next
-                androidLastImage = nil
+                lastPicture = nil
                 if displayOptions.contains(where: { $0.id == display.displayID && !$0.isVirtual }) {
                     lastPhysicalDisplayID = display.displayID
                 }
@@ -301,7 +311,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                 invalidateFocusCheck()
                 replaceEncoder(replacement, bitrate: rate, wifi: wifi)
                 nextPictureTime = -.infinity
-                changingDisplay = false
+                finishDisplaySelection(display.displayID)
                 if displayControls {
                     displayRevision &+= 1
                     if displayRevision == 0 { displayRevision = 1 }
@@ -309,7 +319,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                     publishDisplayState(force: true)
                 }
                 if let picture = pending.firstPicture, let image = picture.imageBuffer {
-                    rememberAndroidImage(image)
+                    rememberPicture(image)
                     encode(image, at: picture.presentationTimeStamp, firstPictureOfSource: true)
                 }
                 refreshCaptureConfiguration()
@@ -341,11 +351,11 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         throw H264HostError("The selected display did not produce a frame.")
     }
 
-    func rejectDisplaySwitch() {
+    func rejectDisplaySwitch(_ request: UInt) {
         queue.async { [weak self] in
-            guard let self, self.changingDisplay else { return }
+            guard let self, self.changingDisplay, request == self.displayRequestID else { return }
             self.changingDisplay = false
-            self.publishDisplayState(force: true, failed: true)
+            self.publishDisplayState(force: true, failed: self.rememberDisplayRequest)
         }
     }
 
@@ -354,7 +364,6 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             guard !stopped else { return }
             stopped = true
             watchdog?.cancel()
-            bitrateUpdate?.cancel()
             androidIdleFrameCheck?.cancel()
             androidIdleFrameCheck = nil
             transport.stop()
@@ -387,14 +396,12 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    func refreshBitrate() {
-        queue.async { [weak self] in
-            guard let self, !self.stopped else { return }
-            self.bitrateUpdate?.cancel()
-            let work = DispatchWorkItem { [weak self] in self?.updateEncoderBitrate() }
-            self.bitrateUpdate = work
-            self.queue.asyncAfter(deadline: .now() + .milliseconds(180), execute: work)
-        }
+    func selectDisplayFromMac(_ id: CGDirectDisplayID) {
+        queue.async { [weak self] in self?.requestDisplay(.id(id)) }
+    }
+
+    func selectBitrate(_ rate: Int, link: AppState.Connection) {
+        queue.async { [weak self] in self?.applyBitrate(rate, link: link) }
     }
 
     func updateFPS(_ fps: Int, wifiFPS: Int) {
@@ -509,15 +516,44 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func targetBitrate(wifi: Bool) -> Int {
         if let androidStream { return androidStream.bitrate }
-        if androidMode { return wifi ? Settings.shared.androidWiFiBitrateKbps * 1_000 : AndroidStreamProfile.usbBitrate }
-        return (wifi ? Settings.shared.wifiBitrateKbps : Settings.shared.usbBitrateKbps) * 1_000
+        return tabletBitrates[wifi ? .wifi : .usb] * 1_000
     }
 
     private func updateEncoderBitrate(force: Bool = false) {
         guard !stopped, let link = transportInUse else { return }
+        _ = installBitrate(targetBitrate(wifi: link == .wifi), link: link, force: force)
+    }
+
+    private var tabletBitrates: H264Bitrates {
+        Settings.shared.h264Bitrates(for: transport.activeDeviceID, android: androidMode)
+    }
+
+    private func applyBitrate(_ rate: Int, link: AppState.Connection) {
+        guard !stopped, androidStream == nil else { return }
+        if Settings.h264BitratePresets(android: androidMode, link: link).contains(rate),
+           transportInUse != link || installBitrate(rate * 1_000, link: link) {
+            Settings.shared.storeH264Bitrate(rate, for: transport.activeDeviceID, android: androidMode, link: link)
+            if transportInUse == link { primePicture() }
+        }
+        announceBitrates()
+    }
+
+    private func announceBitrates() {
+        let saved = tabletBitrates
+        let active = appliedBitrate.map { $0 / 1_000 }
+        let link = transportInUse
+        onBitrates?(H264Bitrates(usb: link == .usb ? active ?? saved.usb : saved.usb,
+                                wifi: link == .wifi ? active ?? saved.wifi : saved.wifi))
+        guard bitrateSubscribed, let link else { return }
+        let fixed = androidStream != nil
+        let presets = fixed ? [] : Settings.h264BitratePresets(android: androidMode, link: link)
+        transport.send(H264BitrateRecord.kind, H264BitrateRecord.state(link: link,
+            current: active ?? saved[link], presets: presets))
+    }
+
+    private func installBitrate(_ rate: Int, link: AppState.Connection, force: Bool = false) -> Bool {
         let wifi = link == .wifi
-        let rate = targetBitrate(wifi: wifi)
-        guard force || appliedBitrate != rate || encoderUsesWiFi != wifi else { return }
+        guard force || appliedBitrate != rate || encoderUsesWiFi != wifi else { return true }
 
         // Some hardware encoders accept a property update after their first
         // picture but continue to encode at the original rate. Prepare the
@@ -526,8 +562,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             let replacement = try makeEncoder(for: source, fps: linkFPS, bitrate: rate, wifi: wifi)
             replaceEncoder(replacement, bitrate: rate, wifi: wifi)
             Log.debug("H.264 \(link.rawValue) target bitrate: \(rate / 1_000) kbps")
+            return true
         } catch {
             onError?("Could not apply the H.264 bitrate. \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -635,14 +673,15 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             pendingCapture?.firstPicture = sample
         } else if stream === capture, acceptRegionFrame(info) {
             if usesAndroid && (CVPixelBufferGetWidth(image) != source.width || CVPixelBufferGetHeight(image) != source.height) { return }
-            rememberAndroidImage(image)
+            rememberPicture(image)
             encode(image, at: sample.presentationTimeStamp)
         }
     }
 
-    private func rememberAndroidImage(_ image: CVImageBuffer) {
+    private func rememberPicture(_ image: CVImageBuffer) {
+        guard usesAndroid || !clientReady || waitingForTabletDisplay else { return }
+        lastPicture = image
         guard usesAndroid else { return }
-        androidLastImage = image
         androidLastScreenFrameAt = .now()
         // A fresh format needs to fill both the decoder and its display queue.
         androidIdleFramesRemaining = lastConfig == nil || regionNeedsKeyframe ? 8 : 3
@@ -659,7 +698,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func flushAndroidIdleFrames() {
         androidIdleFrameCheck = nil
-        guard clientReady, !stopped, encodedRegion == requestedRegion, let image = androidLastImage,
+        guard clientReady, !stopped, encodedRegion == requestedRegion, let image = lastPicture,
               androidIdleFramesRemaining > 0 else { return }
         let idleAt = androidLastScreenFrameAt + .milliseconds(45)
         if DispatchTime.now() < idleAt {
@@ -715,7 +754,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func encode(_ image: CVImageBuffer, at timestamp: CMTime, firstPictureOfSource: Bool = false) {
         captured += 1
-        guard clientReady, let encoder, meetsCadence(timestamp) else { return }
+        guard clientReady, !waitingForTabletDisplay, let encoder, meetsCadence(timestamp) else { return }
         guard firstPictureOfSource || (inEncoder < 3 && inEncoder + unacknowledged.count < outstandingLimit)
         else { throttled += 1; return }
         let frameProperties = wantsKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
@@ -820,6 +859,10 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         generation &+= 1
         clientReady = link != nil
         transportInUse = link
+        bitrateSubscribed = false
+        displayRequestID &+= 1
+        changingDisplay = false
+        setDisplayWaiting(false)
         controlEpoch &+= 1
         remoteControls = false
         extendedControls = false
@@ -851,14 +894,24 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         if link != nil {
             if androidMode && androidStream == nil { updateAndroidSize(wifi: link == .wifi) }
             updateEncoderRate()
-            // ScreenCaptureKit can stay idle indefinitely on a static desktop.
-            if let image = androidLastImage, encodedRegion == nil {
-                rememberAndroidImage(image)
-                encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()))
+            if usesTabletDisplay {
+                setDisplayWaiting(true)
+                restoreTabletDisplay()
+            } else {
+                primePicture()
             }
         }
         refreshCaptureConfiguration()
         onLink?(link)
+        announceBitrates()
+    }
+
+    private func primePicture() {
+        // ScreenCaptureKit can stay idle indefinitely on a static desktop.
+        guard clientReady, let image = lastPicture, encodedRegion == nil, !waitingForTabletDisplay else { return }
+        if usesAndroid { rememberPicture(image) }
+        else { lastPicture = nil }
+        encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()))
     }
 
     private func updateAndroidSize(wifi: Bool) {
@@ -873,7 +926,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             let replacement = try makeEncoder(for: next, fps: linkFPS, bitrate: rate, wifi: wifi)
             source = next
             maxVideoSize = maximum
-            androidLastImage = nil
+            lastPicture = nil
             replaceEncoder(replacement, bitrate: rate, wifi: wifi)
             Log.info("Android video \(next.width)×\(next.height) over \(wifi ? "Wi-Fi" : "USB")")
         } catch {
@@ -953,6 +1006,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             switch data.first {
             case 0: requestDisplay(.virtual)
             case 1: requestDisplay(.builtIn)
+            case 2: requestDisplay(.main)
             default: break
             }
         }
@@ -963,7 +1017,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         if data.isEmpty {
             displayListSubscribed = true
             if !changingDisplay { publishDisplayList() }
-        } else if displayListSubscribed, data.count == 4, !inputBlocked {
+        } else if displayListSubscribed, data.count == 4, !changingDisplay, displayToPresent == 0 {
             let id = H264Wire.number(data)
             guard displayOptions.contains(where: { $0.id == id }), CGDisplayIsActive(id) != 0 else {
                 publishDisplayState(force: true, failed: true)
@@ -973,19 +1027,51 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func requestDisplay(_ target: RemoteDisplaySource) {
-        guard !inputBlocked, let onDisplayRequest else { return }
+    private func requestDisplay(_ target: RemoteDisplaySource, remember: Bool = true) {
+        guard !stopped, !changingDisplay, pendingCapture == nil, displayToPresent == 0,
+              let onDisplayRequest else { return }
         changingDisplay = true
+        rememberDisplayRequest = remember
+        displayRequestID &+= 1
         requestedRegion = nil
         refreshCaptureConfiguration()
         mouse.releaseInputs()
         invalidateFocusCheck()
-        onDisplayRequest(target)
+        onDisplayRequest(target, displayRequestID)
+    }
+
+    private func finishDisplaySelection(_ id: CGDirectDisplayID) {
+        if usesTabletDisplay, rememberDisplayRequest, let device = transport.activeDeviceID {
+            Settings.shared.storeH264Display(H264DisplayPreference(id: id), for: device)
+        }
+        changingDisplay = false
+        setDisplayWaiting(false)
+    }
+
+    private func restoreTabletDisplay() {
+        guard waitingForTabletDisplay, !changingDisplay, let device = transport.activeDeviceID else { return }
+        let preference = Settings.shared.h264Display(for: device)
+        let selected = preference == nil ? CGMainDisplayID() : preference?.activeDisplay()
+        guard let selected else { return }
+        if selected == source.display.displayID {
+            setDisplayWaiting(false)
+            publishDisplayState(force: true)
+            primePicture()
+            refreshCaptureConfiguration()
+        } else {
+            requestDisplay(.id(selected), remember: false)
+        }
+    }
+
+    private func setDisplayWaiting(_ waiting: Bool) {
+        guard waitingForTabletDisplay != waiting else { return }
+        waitingForTabletDisplay = waiting
+        onDisplayWaiting?(waiting)
     }
 
     private func publishDisplayList() {
         guard displayListSubscribed else { return }
-        let list = RemoteDisplayList(selected: source.display.displayID,
+        let list = RemoteDisplayList(selected: waitingForTabletDisplay ? 0 : source.display.displayID,
                                      lastPhysical: lastPhysicalDisplayID, displays: displayOptions)
         guard list != publishedDisplayList, let payload = try? JSONEncoder().encode(list),
               payload.count <= RemoteControlRecord.maxDisplayListBytes else { return }
@@ -1003,6 +1089,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         let hasBuiltIn = foundDisplays && activeDisplays.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) != 0 }
         let hasVirtual = virtualDisplayID.map { CGDisplayIsActive($0) != 0 } ?? false
         let flags: UInt8 = (hasBuiltIn ? 1 : 0) | (hasVirtual ? 2 : 0) | (source.isBuiltIn ? 4 : 0)
+            | (waitingForTabletDisplay ? 16 : 0)
         guard force || publishedDisplayFlags != flags else { return }
         publishedDisplayFlags = flags
         transport.send(RemoteControlRecord.display, Data([flags | (failed ? 8 : 0)]) + H264Wire.be(displayToPresent))
@@ -1078,6 +1165,17 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         guard remoteControls else { return }
+        if type == H264BitrateRecord.kind {
+            if data.isEmpty {
+                bitrateSubscribed = true
+                announceBitrates()
+            } else if bitrateSubscribed, let (link, rate) = H264BitrateRecord.decodeRequest(data), link == transportInUse {
+                applyBitrate(rate, link: link)
+            } else if bitrateSubscribed {
+                announceBitrates()
+            }
+            return
+        }
         if type == RemoteControlRecord.batteryLevel {
             guard data.count == 1, let value = data.first else { return }
             if value == UInt8.max {
@@ -1210,6 +1308,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         publishDisplayState()
+        restoreTabletDisplay()
         heartbeats += 1
         transport.tick(sendHeartbeat: heartbeats.isMultiple(of: 2))
         if clientReady, androidUSBActive {

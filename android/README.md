@@ -22,7 +22,8 @@ requires Android 8 or later and uses the tablet's hardware H.264 decoder.
 
 4. Open RePadoMac on both devices. In the Mac app, choose **H.264**, select
    **Android** under **Tablet**, then choose **USB first** and start streaming.
-   The first USB connection pairs the tablet for Wi-Fi.
+   The first USB connection pairs the tablet for Wi-Fi and mirrors the main
+   Mac screen.
 
 Leave both devices on the same reachable network for automatic fallback to
 encrypted Wi-Fi. Connect the cable again to return to USB. On the tablet,
@@ -34,18 +35,21 @@ address** if the paired Mac cannot be found automatically.
 | Connection | Maximum video size | Bitrate setting |
 | --- | ---: | ---: |
 | USB | 2048×1536 | 30 Mbps |
-| Wi-Fi | 1600×1200 | 12, 16, or 20 Mbps in the Mac app |
+| Wi-Fi | 1600×1200 | 12, 16, or 20 Mbps |
 
 Both links use the Mac's selected FPS limit. Actual frame size preserves the
-source's proportions. Wi-Fi frame rate depends on local network conditions.
+source's proportions. Open **Wi-Fi bitrate** on the tablet or use the Mac
+picker to change the bitrate during a stream. The applied preset appears on
+both devices and is saved for that tablet. Wi-Fi frame rate depends on local
+network conditions.
 
 ## Displays and controls
 
-With one screen, the tablet mirrors it. For more desktop space, use
+For more desktop space, use
 **Add a virtual display for extended screen** in the Mac app and configure a
-2048×1536 virtual display. Select a display on the Mac or from either
-tablet edge. The app waits for the selected source to return after the Mac
-locks, sleeps, or temporarily loses that display.
+2048×1536 virtual display. Select any available display on the Mac or from
+either tablet edge. Each tablet remembers its last source. If that display
+temporarily disappears, wait for it to return or tap **Open Mac Screen**.
 
 Swipe inward from the left or right edge to open the radial menu. Slide
 through **Displays** to a numbered display and release to select it. Release

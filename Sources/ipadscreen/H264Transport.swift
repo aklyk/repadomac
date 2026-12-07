@@ -46,6 +46,7 @@ final class H264Transport {
         var expectedProof: String?
         var ready = false
         var remoteControls = false
+        var deviceID: String?
 
         init(link: NWConnection, usb: Bool) { self.link = link; self.usb = usb }
     }
@@ -62,6 +63,7 @@ final class H264Transport {
     private var active: Peer?
     private var usbPreferred: Bool
     private var stopped = false
+    var activeDeviceID: String? { active?.deviceID }
 
     var onLink: ((AppState.Connection?) -> Void)?
     var onControl: ((UInt8, Data) -> Void)?
@@ -258,6 +260,7 @@ final class H264Transport {
             guard type == 0x49, usbPreferred, let parts = H264Wire.fields(body, count: 2),
                   parts[0] == "2", H264Wire.isHex(parts[1], size: 32) else { close(peer); return }
             let id = parts[1]
+            peer.deviceID = id
             let key = Settings.shared.h264Key(for: id) ?? PairingCrypto.randomHex(bytes: 32)
             let android = androidMode || androidLink != nil
             Settings.shared.storeH264Key(key, for: id, android: android)
@@ -273,6 +276,7 @@ final class H264Transport {
            H264Wire.isHex(parts[1], size: 32), H264Wire.isHex(parts[2], size: 32),
            androidLink != nil || Settings.shared.h264DeviceIsAndroid(parts[1]) == androidMode,
            let stored = Settings.shared.h264Key(for: parts[1]), let key = PairingCrypto.data(fromHex: stored) {
+            peer.deviceID = parts[1]
             let clientNonce = parts[2]
             let serverNonce = PairingCrypto.randomHex(bytes: 16)
             let proof = PairingCrypto.proof(key: key, tag: "ips-h264/2/server", clientNonce: clientNonce, serverNonce: serverNonce)

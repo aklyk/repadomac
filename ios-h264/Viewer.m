@@ -46,7 +46,8 @@ static NSString *const ScrollSensitivityKey = @"ScrollSensitivity";
 static NSString *const ScrollAccelerationKey = @"ScrollAcceleration";
 // Store sensitivity in the original units so saved values keep their gain.
 static const CGFloat ScrollSensitivityPerPercent = 0.65;
-enum { DisplayBuiltInAvailable = 1, DisplayVirtualAvailable = 2, DisplayShowingBuiltIn = 4, DisplaySwitchFailed = 8 };
+enum { DisplayBuiltInAvailable = 1, DisplayVirtualAvailable = 2, DisplayShowingBuiltIn = 4,
+       DisplaySwitchFailed = 8, DisplayWaitingForSaved = 16 };
 
 static BOOL readAll(int fd, void *buffer, size_t count) {
     uint8_t *p = buffer;
@@ -185,6 +186,7 @@ static int dialWiFi(NSString *host) {
     UIView *_video;
     VideoView *_picture;
     UILabel *_label;
+    UIButton *_openMacScreen;
     NSLock *_socketLock;
     NSLock *_receiveGate;
     H264Channel *_channel;             // retained by the active receiver
@@ -264,6 +266,15 @@ static int dialWiFi(NSString *host) {
     _label.layer.cornerRadius = 8;
     _label.clipsToBounds = YES;
     [_video addSubview:_label];
+
+    _openMacScreen = [UIButton buttonWithType:UIButtonTypeCustom];
+    _openMacScreen.frame = CGRectMake(20, 82, 200, 44);
+    _openMacScreen.backgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
+    _openMacScreen.layer.cornerRadius = 8;
+    [_openMacScreen setTitle:@"Open Mac Screen" forState:UIControlStateNormal];
+    [_openMacScreen addTarget:self action:@selector(openMacScreen) forControlEvents:UIControlEventTouchUpInside];
+    _openMacScreen.hidden = YES;
+    [_video addSubview:_openMacScreen];
 
     UITapGestureRecognizer *tap = [[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tap:)] autorelease];
     UIPanGestureRecognizer *drag = [[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)] autorelease];
@@ -551,6 +562,7 @@ static int dialWiFi(NSString *host) {
     [self send:'c' bytes:&controls length:1 epoch:epoch];
     [self send:'d' bytes:NULL length:0 epoch:epoch];
     [self send:'a' bytes:NULL length:0 epoch:epoch];
+    [self send:'b' bytes:NULL length:0 epoch:epoch];
 
     [self receiveFrames:fd channel:channel epoch:epoch];
     [_socketLock lock];
@@ -733,6 +745,7 @@ static int dialWiFi(NSString *host) {
                 continue;
             }
             if ((kind == 'c' && size == 2 && bytes[0] == RemoteControlVersion) ||
+                (kind == 'b' && size >= 3 && size <= 19 && (size & 1) && bytes[0] <= 1) ||
                 (kind == 'D' && size && size <= MaxDisplayListBytes) ||
                 (kind == 'l' && size == 3 && (bytes[0] & 0x7f) <= 2) ||
                 (kind == 'f' && (size == 4 || size == 5 || (size == 9 && bytes[4] == 3) || size == 13)) ||
@@ -864,7 +877,7 @@ static int dialWiFi(NSString *host) {
             _shown++;
             _drawTotal += CFAbsoluteTimeGetCurrent() - now;
             _hasShownVideo = YES;
-            _label.hidden = YES;
+            _label.hidden = !(_displayFlags & DisplayWaitingForSaved);
             if (presentation) [self displayedSource:presentation epoch:presentationEpoch];
 #if IPS_H264_TOUCH_PROBE
             if (!_probeScheduled) {
@@ -944,6 +957,17 @@ static int dialWiFi(NSString *host) {
     return current;
 }
 
+- (void)settingsPanelDidSelectBitrate:(NSUInteger)kbps link:(NSUInteger)link {
+    uint8_t bytes[] = { (uint8_t)link, (uint8_t)(kbps >> 8), (uint8_t)kbps };
+    [self enqueue:'b' data:[NSData dataWithBytes:bytes length:sizeof(bytes)]];
+}
+
+- (void)openMacScreen {
+    if (!(_displayFlags & DisplayWaitingForSaved)) return;
+    uint8_t primary = 2;
+    [self enqueue:'d' data:[NSData dataWithBytes:&primary length:1]];
+}
+
 - (void)remoteRecord:(uint8_t)kind data:(NSData *)data epoch:(unsigned)epoch {
     if (![self hasEpoch:epoch]) return;
     if (kind == 'c') {
@@ -967,6 +991,13 @@ static int dialWiFi(NSString *host) {
         _systemAudioEnabled = ((const uint8_t *)data.bytes)[0] != 0;
         [_panel setSystemAudio:_systemAudioEnabled available:YES];
         [self updateAudioPlayback];
+    } else if (kind == 'b') {
+        const uint8_t *bytes = data.bytes;
+        NSMutableArray *presets = [NSMutableArray array];
+        for (NSUInteger i = 3; i < data.length; i += 2) {
+            [presets addObject:@(read16(bytes + i))];
+        }
+        [_panel setStreamBitrate:read16(bytes + 1) link:bytes[0] presets:presets];
     } else if (kind == 'l') {
         const uint8_t *bytes = data.bytes;
         [_brightness receiveMode:bytes[0] & 0x7f level:read16(bytes + 1) snapshot:(bytes[0] & 0x80) != 0];
@@ -979,8 +1010,20 @@ static int dialWiFi(NSString *host) {
         BOOL sourceChanged = (marker && marker != _displayPresented) ||
             (_displayFlags && ((_displayFlags ^ bytes[0]) & DisplayShowingBuiltIn));
         if (sourceChanged) [self resetRegionZoom];
+        BOOL wasMissing = (_displayFlags & DisplayWaitingForSaved) != 0;
         _displayFlags = bytes[0];
-        _waitingForDisplay = marker && marker != _displayPresented;
+        BOOL missing = (_displayFlags & DisplayWaitingForSaved) != 0;
+        _waitingForDisplay = missing || (marker && marker != _displayPresented);
+        _picture.hidden = missing;
+        _openMacScreen.hidden = !missing;
+        if (missing) {
+            [self hideRemoteKeyboard];
+            [self setRemoteKeysVisible:NO];
+            _label.text = @"Waiting for your last display to return…";
+            _label.hidden = NO;
+        } else if (wasMissing) {
+            _label.text = @"Waiting for the Mac stream to resume…";
+        }
         if (_waitingForDisplay) _scrollActive = NO;
         [_brightness setDisplayReady:!_waitingForDisplay];
         [self updateDisplayMenu];
@@ -1013,6 +1056,9 @@ static int dialWiFi(NSString *host) {
     [self updateBrightnessSettings];
     _waitingForDisplay = NO;
     _displayFlags = 0;
+    _openMacScreen.hidden = YES;
+    _picture.hidden = NO;
+    [_panel setStreamBitrate:0 link:0 presets:nil];
     [_displayOptions release];
     _displayOptions = nil;
     _activeDisplayID = _lastPhysicalDisplayID = 0;
@@ -1079,9 +1125,11 @@ static int dialWiFi(NSString *host) {
         }
         BOOL expand = physicalCount > 1 || _displayOptions.count > 2;
         NSDictionary *alternative = [self alternateDisplay];
-        _wheel.offersDisplaySwitch = !_waitingForDisplay && _displayOptions.count > 1 && alternative != nil;
-        _wheel.displayChoices = _wheel.offersDisplaySwitch && expand ? _displayOptions : nil;
-        if (expand) _wheel.displayTitle = @"Displays";
+        BOOL missing = (_displayFlags & DisplayWaitingForSaved) != 0;
+        _wheel.offersDisplaySwitch = missing ? _displayOptions.count > 0 :
+            (!_waitingForDisplay && _displayOptions.count > 1 && alternative != nil);
+        _wheel.displayChoices = _wheel.offersDisplaySwitch && (expand || missing) ? _displayOptions : nil;
+        if (expand || missing) _wheel.displayTitle = @"Displays";
         else if ([[alternative objectForKey:@"isVirtual"] boolValue]) _wheel.displayTitle = @"Virtual";
         else if (_displayFlags & DisplayBuiltInAvailable) _wheel.displayTitle = @"MacBook";
         else _wheel.displayTitle = [alternative objectForKey:@"name"];
@@ -1094,7 +1142,7 @@ static int dialWiFi(NSString *host) {
 }
 
 - (void)requestDisplaySwitch:(uint8_t)kind data:(NSData *)data {
-    if (_waitingForDisplay) return;
+    if (_waitingForDisplay && !(_displayFlags & DisplayWaitingForSaved)) return;
     [self resetRegionZoom];
     [self hideRemoteKeyboard];
     [self setRemoteKeysVisible:NO];
@@ -1107,7 +1155,8 @@ static int dialWiFi(NSString *host) {
 }
 
 - (void)remoteDisplaySelected:(uint32_t)identifier {
-    if (!_wheel.offersDisplaySwitch || !identifier || identifier == _activeDisplayID) return;
+    if (!_wheel.offersDisplaySwitch || !identifier ||
+        (identifier == _activeDisplayID && !(_displayFlags & DisplayWaitingForSaved))) return;
     for (NSDictionary *choice in _displayOptions) {
         if ([[choice objectForKey:@"id"] unsignedIntValue] == identifier) {
             uint32_t target = htonl(identifier);
@@ -1123,8 +1172,8 @@ static int dialWiFi(NSString *host) {
     [_frameLock unlock];
     if (![self hasEpoch:epoch]) return;
     _displayPresented = marker;
-    _waitingForDisplay = NO;
-    [_brightness setDisplayReady:YES];
+    _waitingForDisplay = (_displayFlags & DisplayWaitingForSaved) != 0;
+    [_brightness setDisplayReady:!_waitingForDisplay];
     [self updateDisplayMenu];
     uint32_t networkMarker = htonl(marker);
     dispatch_async(_input, ^{ [self send:'d' bytes:&networkMarker length:sizeof(networkMarker) epoch:epoch]; });

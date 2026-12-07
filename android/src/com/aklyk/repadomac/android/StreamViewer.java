@@ -276,6 +276,7 @@ final class StreamViewer implements Closeable {
         link.send('c', new byte[]{1});
         link.send('d', VideoLink.EMPTY);
         link.send('a', VideoLink.EMPTY);
+        link.send('b', VideoLink.EMPTY);
         synchronized (this) {
             if (closed || peer.isClosed()) return;
             controls = new Controls(peer, link);
@@ -326,7 +327,8 @@ final class StreamViewer implements Closeable {
                 } else if (record.type == 'M') {
                     if (size == 1 && (body[0] == 0 || body[0] == 1)) receiveMode(body);
                 } else if (record.type == 'c' || record.type == 'D' || record.type == 'f'
-                        || record.type == 'l' || record.type == 'p') {
+                        || record.type == 'l' || record.type == 'p'
+                        || (record.type == 'b' && size >= 3 && size <= 19 && (size & 1) != 0)) {
                     listener.record(record.type, body);
                 }
             }

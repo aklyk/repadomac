@@ -15,6 +15,7 @@ final class Engine {
     var usbDevice: String?
     var androidStream: AndroidStreamProfile?
     var androidListenerPort: UInt16?
+    var usesTabletDisplay = true
     private var capture: ScreenCaptureEngine?
     private var cursorStream: CursorStream?
     private var iproxy: Process?
@@ -99,7 +100,11 @@ final class Engine {
             display = displays.first { $0.displayID == saved }
         } else {
             let mainDisplayID = CGMainDisplayID()
-            display = pickVirtualDisplay() ?? displays.first { $0.displayID == mainDisplayID }
+            let main = displays.first { $0.displayID == mainDisplayID }
+            display = Settings.shared.codec == .h264 && usesTabletDisplay ? main : pickVirtualDisplay() ?? main
+        }
+        if display == nil && Settings.shared.codec == .h264 && usesTabletDisplay {
+            if let main = displays.first(where: { $0.displayID == CGMainDisplayID() }) { return main }
         }
         guard let display else {
             throw saved != 0 || selectedDisplay != nil ? EngineError.selectedDisplayUnavailable : EngineError.noDisplay
@@ -284,7 +289,7 @@ final class Engine {
                             fps: settings.fps, wifiFPS: androidStream == nil && !settings.androidMode ? settings.wifiFPS : settings.fps,
                             usbPreferred: androidStream?.link.usesUSB ?? settings.useUSB, touchEnabled: settings.touchEnabled,
                             device: usbDevice, androidStream: androidStream, androidMode: settings.androidMode,
-                            androidListenerPort: androidListenerPort)
+                            androidListenerPort: androidListenerPort, usesTabletDisplay: usesTabletDisplay)
         h264 = host
         publishRemoteDisplayList(displays, to: host)
         host.onLink = { [weak self, weak host] link in
@@ -316,10 +321,22 @@ final class Engine {
                 self.state?.systemAudioEnabled = enabled
             }
         }
-        host.onDisplayRequest = { [weak self, weak host] target in
+        host.onDisplayRequest = { [weak self, weak host] target, request in
             Task { @MainActor in
                 guard let self, let host else { return }
-                await self.switchRemoteDisplay(to: target, host: host, preferredVirtual: virtualDisplayID)
+                await self.switchRemoteDisplay(to: target, host: host, preferredVirtual: virtualDisplayID, request: request)
+            }
+        }
+        host.onDisplayWaiting = { [weak self, weak host] waiting in
+            DispatchQueue.main.async {
+                guard let self, let host, self.h264 === host else { return }
+                self.state?.waitingForTabletDisplay = waiting
+            }
+        }
+        host.onBitrates = { [weak self, weak host] rates in
+            DispatchQueue.main.async {
+                guard let self, let host, self.h264 === host else { return }
+                self.state?.h264Bitrates = rates
             }
         }
         host.onStats = { [weak self, weak host] fps, decode, mbps in
@@ -360,9 +377,12 @@ final class Engine {
     }
 
     private func switchRemoteDisplay(to target: RemoteDisplaySource, host: H264Host,
-                                     preferredVirtual: CGDirectDisplayID?) async {
+                                     preferredVirtual: CGDirectDisplayID?, request: UInt) async {
+        while transitioning && h264 === host && !captureSuspended && !needsRebuild {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
         guard h264 === host, isRunning, !transitioning, !captureSuspended, !needsRebuild else {
-            host.rejectDisplaySwitch()
+            host.rejectDisplaySwitch(request)
             return
         }
         transitioning = true
@@ -375,6 +395,8 @@ final class Engine {
                 ?? available.first(where: isVirtualDisplay)
             let selected: SCDisplay?
             switch target {
+            case .main:
+                selected = available.first { $0.displayID == CGMainDisplayID() }
             case .builtIn:
                 selected = available.first { CGDisplayIsBuiltin($0.displayID) != 0 }
             case .virtual:
@@ -383,17 +405,17 @@ final class Engine {
                 selected = available.first { $0.displayID == id }
             }
             guard h264 === host, !captureSuspended, !needsRebuild else {
-                host.rejectDisplaySwitch()
+                host.rejectDisplaySwitch(request)
                 return
             }
             guard let display = selected else {
                 publishDisplayList(available)
                 publishRemoteDisplayList(available, to: host)
-                host.rejectDisplaySwitch()
+                host.rejectDisplaySwitch(request)
                 return
             }
             let scale = CGDisplayIsBuiltin(display.displayID) != 0 ? 1 : Settings.shared.scale
-            let size = try await host.switchDisplay(display, scale: scale, virtualDisplayID: virtual?.displayID)
+            let size = try await host.switchDisplay(display, scale: scale, virtualDisplayID: virtual?.displayID, request: request)
             guard h264 === host, !captureSuspended, !needsRebuild else { return }
             rememberDisplay(display, persist: true)
             publishDisplayList(available)
@@ -401,7 +423,7 @@ final class Engine {
             state?.frameSize = size
             state?.statusText = ""
         } catch {
-            host.rejectDisplaySwitch()
+            host.rejectDisplaySwitch(request)
             Log.error("Could not switch the H.264 source: \(error.localizedDescription)")
         }
     }
@@ -452,6 +474,8 @@ final class Engine {
         if let host = h264 {
             h264 = nil
             state?.iPadBattery = nil
+            state?.waitingForTabletDisplay = false
+            state?.h264Bitrates = Settings.shared.h264Bitrates(for: nil, android: Settings.shared.androidMode)
             await host.stop()
         }
 
@@ -487,8 +511,22 @@ final class Engine {
         await capture?.updateFrameRate(fps)
     }
 
-    func applyBitrate() {
-        h264?.refreshBitrate()
+    func applyBitrate(_ rate: Int, link: AppState.Connection) {
+        if let h264 {
+            h264.selectBitrate(rate, link: link)
+        } else {
+            let settings = Settings.shared
+            settings.storeH264Bitrate(rate, for: nil, android: settings.androidMode, link: link)
+            state?.h264Bitrates = settings.h264Bitrates(for: nil, android: settings.androidMode)
+        }
+    }
+
+    func applyDisplaySelection() async {
+        if let h264, let id = state?.selectedDisplayID, id != 0 {
+            h264.selectDisplayFromMac(id)
+        } else {
+            await applyScale()
+        }
     }
 
     func applyQuality() {

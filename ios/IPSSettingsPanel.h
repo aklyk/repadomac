@@ -19,6 +19,7 @@ enum { IPSScrollSensitivityMin = 5, IPSScrollSensitivityDefault = 40, IPSScrollS
 @optional
 - (void)settingsPanelDidChangeAutoShowKeys:(BOOL)enabled;
 - (void)settingsPanelDidChangeSystemAudio:(BOOL)enabled;
+- (void)settingsPanelDidSelectBitrate:(NSUInteger)kbps link:(NSUInteger)link;
 - (void)settingsPanelDidChangeBrightnessOptions:(NSUInteger)options;
 - (void)settingsPanelDidRequestBrightnessMatch;
 - (void)settingsPanelDidRequestBrightnessReset;
@@ -48,6 +49,7 @@ enum { IPSScrollSensitivityMin = 5, IPSScrollSensitivityDefault = 40, IPSScrollS
 - (void)setUSBSelected:(BOOL)usb;
 - (void)setAutoShowKeys:(BOOL)enabled;
 - (void)setSystemAudio:(BOOL)enabled available:(BOOL)available;
+- (void)setStreamBitrate:(NSUInteger)kbps link:(NSUInteger)link presets:(NSArray *)presets;
 - (void)setBrightnessOptions:(NSUInteger)options detail:(NSString *)detail
                      canMatch:(BOOL)canMatch canReset:(BOOL)canReset;
 - (void)setScrollSensitivity:(CGFloat)percent acceleration:(BOOL)enabled;

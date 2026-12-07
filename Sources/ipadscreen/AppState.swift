@@ -29,6 +29,7 @@ final class AppState: ObservableObject {
     @Published private(set) var accessibilityAllowed = AXIsProcessTrusted()
     /// Why something is wrong, if anything; empty when all is well.
     @Published var statusText = ""
+    @Published var waitingForTabletDisplay = false
 
     /// Code a device enters to receive the stream over Wi-Fi.
     @Published var pairingCode = Settings.shared.pairingCode
@@ -63,34 +64,15 @@ final class AppState: ObservableObject {
         didSet {
             guard oldValue != androidMode else { return }
             Settings.shared.androidMode = androidMode
+            h264Bitrates = Settings.shared.h264Bitrates(for: nil, android: androidMode)
             refreshConnectionPreference()
             onTabletChanged?()
         }
     }
     var tabletName: String { androidMode ? "Android" : "iPad" }
-    @Published var androidWiFiBitrateKbps = Settings.shared.androidWiFiBitrateKbps {
-        didSet {
-            guard oldValue != androidWiFiBitrateKbps else { return }
-            Settings.shared.androidWiFiBitrateKbps = androidWiFiBitrateKbps
-            onBitrateChanged?()
-        }
-    }
+    @Published var h264Bitrates = Settings.shared.h264Bitrates(for: nil, android: Settings.shared.androidMode)
     @Published var wifiFPS: Int {
         didSet { Settings.shared.wifiFPS = wifiFPS; onSettingsChanged?() }
-    }
-    @Published var usbBitrateKbps: Int {
-        didSet {
-            guard oldValue != usbBitrateKbps else { return }
-            Settings.shared.usbBitrateKbps = usbBitrateKbps
-            onBitrateChanged?()
-        }
-    }
-    @Published var wifiBitrateKbps: Int {
-        didSet {
-            guard oldValue != wifiBitrateKbps else { return }
-            Settings.shared.wifiBitrateKbps = wifiBitrateKbps
-            onBitrateChanged?()
-        }
     }
     @Published var touchEnabled: Bool {
         didSet { Settings.shared.touchEnabled = touchEnabled; onTouchChanged?() }
@@ -119,7 +101,7 @@ final class AppState: ObservableObject {
     func chooseDisplay(_ id: UInt32) {
         guard selectedDisplayID != id else { return }
         selectedDisplayID = id
-        Settings.shared.displayID = id
+        if !isRunning || codec != .h264 { Settings.shared.displayID = id }
         onDisplayChanged?()
     }
 
@@ -147,7 +129,7 @@ final class AppState: ObservableObject {
     var onRegenerateCode: (() -> Void)?
     var onCodecChanged: (() -> Void)?
     var onTabletChanged: (() -> Void)?
-    var onBitrateChanged: (() -> Void)?
+    var onBitrateChanged: ((Connection, Int) -> Void)?
     var onTouchChanged: (() -> Void)?
     var onSystemAudioChanged: ((Bool) -> Void)?
     var onClipboardSyncChanged: (() -> Void)?
@@ -164,8 +146,6 @@ final class AppState: ObservableObject {
         useUSB = s.useUSB
         codec = s.codec
         wifiFPS = s.wifiFPS
-        usbBitrateKbps = s.usbBitrateKbps
-        wifiBitrateKbps = s.wifiBitrateKbps
         touchEnabled = s.touchEnabled
         clipboardSyncEnabled = s.clipboardSyncEnabled
         autoQuality = s.autoQuality

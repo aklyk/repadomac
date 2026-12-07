@@ -296,6 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine.usbDevice = options.device
         engine.androidStream = options.androidStream
         engine.androidListenerPort = options.androidMode ? options.port : nil
+        engine.usesTabletDisplay = options.displayIndex == nil
         state.targetFPS = Settings.shared.fps
         state.useUSB = Settings.shared.useUSB
         state.codec = Settings.shared.codec
@@ -380,7 +381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.state.h264Paired = Settings.shared.hasH264Pairing
             Task { @MainActor in await self?.engine.applyScale() }
         }
-        state.onBitrateChanged = { [weak self] in self?.engine.applyBitrate() }
+        state.onBitrateChanged = { [weak self] link, rate in self?.engine.applyBitrate(rate, link: link) }
         state.onTouchChanged = { [weak self] in self?.engine.applyTouchInput() }
         state.onSystemAudioChanged = { [weak self] enabled in self?.engine.setSystemAudioEnabled(enabled) }
         state.onClipboardSyncChanged = { [weak self] in self?.engine.applyClipboardSync() }
@@ -392,7 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in await self?.engine.applyScale() }
         }
         state.onDisplayChanged = { [weak self] in
-            Task { @MainActor in await self?.engine.applyScale() }
+            Task { @MainActor in await self?.engine.applyDisplaySelection() }
         }
         state.onConnectionModeChanged = { [weak self] in
             Task { @MainActor in await self?.engine.applyConnectionMode() }

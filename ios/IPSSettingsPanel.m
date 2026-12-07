@@ -5,7 +5,7 @@ static const CGFloat kPanelWidth = 320.0;
 static const CGFloat kRowHeight = 44.0;
 static const NSTimeInterval kSlideDuration = 0.28;
 
-enum { BrightnessScopeMenu = 1, BrightnessCalibrationMenu };
+enum { BrightnessScopeMenu = 1, BrightnessCalibrationMenu, BitrateMenu };
 
 static const NSUInteger BrightnessModes = IPSBrightnessDuet | IPSBrightnessMirror;
 
@@ -17,6 +17,10 @@ static NSString *brightnessScopeTitle(NSUInteger scope) {
     return [@[@"Off", @"Extended display", @"Mirror", @"Both modes"] objectAtIndex:scope];
 }
 
+static NSString *bitrateTitle(NSUInteger kbps) {
+    return [NSString stringWithFormat:@"%g Mbps", kbps / 1000.0];
+}
+
 @interface IPSSettingsPanel () <UITextFieldDelegate, UIActionSheetDelegate>
 @end
 
@@ -25,7 +29,10 @@ static NSString *brightnessScopeTitle(NSUInteger scope) {
     UIView *_sheet;           // the sliding panel itself
     UIView *_handle;          // grab handle on the edge
 
-    UILabel *_statusValue;
+    UILabel *_statusName, *_statusValue;
+    UIButton *_bitrateButton;
+    NSArray *_bitratePresets;
+    NSUInteger _streamBitrate, _bitrateLink, _bitrateRevision, _bitrateMenuRevision;
     UILabel *_fpsValue;
     UILabel *_decodeValue;
     UILabel *_mbpsValue;
@@ -66,6 +73,7 @@ static NSString *brightnessScopeTitle(NSUInteger scope) {
 
 - (void)dealloc {
     [_host release];
+    [_bitratePresets release];
     [super dealloc];
 }
 
@@ -277,6 +285,7 @@ static void IPSShrinkToFit(UILabel *label) {
     name.textColor = [UIColor whiteColor];
     name.backgroundColor = [UIColor clearColor];
     [card addSubview:name];
+    _statusName = name;
     [name release];
 
     // Same 14 px inset on the right as the "Status" label on the left; it
@@ -292,7 +301,50 @@ static void IPSShrinkToFit(UILabel *label) {
     [card addSubview:_statusValue];
     [_statusValue release];
 
+    _bitrateButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _bitrateButton.frame = _statusValue.frame;
+    _bitrateButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentRight;
+    _bitrateButton.titleLabel.font = [UIFont systemFontOfSize:15];
+    [_bitrateButton setTitleColor:[UIColor colorWithRed:0.47 green:0.70 blue:1.0 alpha:1.0]
+                        forState:UIControlStateNormal];
+    [_bitrateButton setTitleColor:[UIColor colorWithWhite:0.85 alpha:1] forState:UIControlStateDisabled];
+    [_bitrateButton addTarget:self action:@selector(chooseBitrate:) forControlEvents:UIControlEventTouchUpInside];
+    _bitrateButton.hidden = YES;
+    [card addSubview:_bitrateButton];
+
     return y + kRowHeight + 8;
+}
+
+- (void)setStreamBitrate:(NSUInteger)kbps link:(NSUInteger)link presets:(NSArray *)presets {
+    if (_bitrateLink != link || (_bitratePresets != presets && ![_bitratePresets isEqualToArray:presets])) {
+        _bitrateRevision++;
+        [_bitratePresets release];
+        _bitratePresets = [presets copy];
+    }
+    _streamBitrate = kbps;
+    _bitrateLink = link;
+    _statusName.text = !kbps ? @"Status" : link == 0 ? @"USB bitrate" : @"Wi-Fi bitrate";
+    _statusValue.hidden = kbps != 0;
+    _bitrateButton.hidden = kbps == 0;
+    _bitrateButton.enabled = _bitratePresets.count > 0;
+    NSString *title = bitrateTitle(kbps);
+    [_bitrateButton setTitle:_bitrateButton.enabled ? [title stringByAppendingString:@" ›"] : title
+                    forState:UIControlStateNormal];
+}
+
+- (void)chooseBitrate:(UIButton *)sender {
+    if (!_bitratePresets.count) return;
+    UIActionSheet *sheet = [[[UIActionSheet alloc] initWithTitle:_statusName.text
+        delegate:self cancelButtonTitle:nil destructiveButtonTitle:nil otherButtonTitles:nil] autorelease];
+    sheet.tag = BitrateMenu;
+    _bitrateMenuRevision = _bitrateRevision;
+    for (NSNumber *preset in _bitratePresets) {
+        NSUInteger rate = preset.unsignedIntegerValue;
+        NSString *title = bitrateTitle(rate);
+        [sheet addButtonWithTitle:rate == _streamBitrate ? [@"✓ " stringByAppendingString:title] : title];
+    }
+    sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"Cancel"];
+    [sheet showFromRect:sender.bounds inView:sender animated:YES];
 }
 
 /// Stats in two rows: what drives picture quality on top, the network side
@@ -546,7 +598,12 @@ static void IPSShrinkToFit(UILabel *label) {
 
 - (void)actionSheet:(UIActionSheet *)sheet clickedButtonAtIndex:(NSInteger)index {
     if (index < 0 || index == sheet.cancelButtonIndex) return;
-    if (sheet.tag == BrightnessScopeMenu && (NSUInteger)index <= BrightnessModes) {
+    if (sheet.tag == BitrateMenu && _bitrateMenuRevision == _bitrateRevision &&
+        (NSUInteger)index < _bitratePresets.count &&
+        [_delegate respondsToSelector:@selector(settingsPanelDidSelectBitrate:link:)]) {
+        [_delegate settingsPanelDidSelectBitrate:[[_bitratePresets objectAtIndex:index] unsignedIntegerValue]
+                                          link:_bitrateLink];
+    } else if (sheet.tag == BrightnessScopeMenu && (NSUInteger)index <= BrightnessModes) {
         NSUInteger options = index == 0 ? _brightnessOptions & BrightnessModes : IPSBrightnessEnabled | (NSUInteger)index;
         [_delegate settingsPanelDidChangeBrightnessOptions:options];
     } else if (sheet.tag == BrightnessCalibrationMenu) {

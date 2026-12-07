@@ -103,7 +103,7 @@ final class SettingsSheet extends FrameLayout {
         row.setMinimumHeight(dp(48));
         row.setPadding(dp(12), dp(4), dp(12), dp(4));
         row.setBackground(ripple(ROW));
-        row.setOnClickListener(v -> action.run());
+        if (action != null) row.setOnClickListener(v -> action.run());
         TextView label = text(name, 15, Color.WHITE);
         row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
         TextView trailing = text(value, 13, SECONDARY);
