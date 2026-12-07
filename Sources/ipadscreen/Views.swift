@@ -290,7 +290,7 @@ struct StatusBadge: View {
         if !state.statusText.isEmpty && !state.isRunning { return state.statusText }
         if !state.isRunning { return "Stopped" }
         if state.waitingForTabletDisplay { return "Waiting for display…" }
-        if state.clientCount == 0 { return "Waiting for \(state.tabletName)" }
+        if state.clientCount == 0 { return state.codec == .h264 ? "Waiting for a tablet" : "Waiting for iPad" }
         // USB selected but running over Wi-Fi: say so, rather than showing
         // a label that contradicts the picker.
         if state.useUSB && state.connection == .wifi { return "Wi-Fi · no USB cable" }
@@ -308,11 +308,15 @@ struct LinkSetupView: View {
             PairingCodeView(state: state, compact: compact)
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                Picker("Tablet", selection: $state.androidMode) {
-                    Text("iPad").tag(false)
-                    Text("Android").tag(true)
+                if state.tablets.count > 1 {
+                    Picker("Tablet", selection: Binding(get: { state.selectedTabletID },
+                                                        set: { id in
+                                                            if let id { state.onTabletChanged?(id) }
+                                                        })) {
+                        ForEach(state.tablets) { tablet in Text(tablet.label).tag(Optional(tablet.id)) }
+                    }
+                    .controlSize(.small)
                 }
-                .controlSize(.small)
                 if state.h264Paired {
                     HStack {
                         Label("Wi-Fi paired", systemImage: "lock")
@@ -323,17 +327,17 @@ struct LinkSetupView: View {
                             .controlSize(.small)
                     }
                 } else {
-                    Text(state.androidMode ? "Enable USB debugging on Android and connect USB to pair for Wi-Fi."
-                                           : "Connect USB once to pair the iPad for Wi-Fi.")
+                    Text("Connect a tablet by USB to pair it for Wi-Fi.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
             }
-            .alert("Forget paired \(state.tabletName) devices?", isPresented: $confirming) {
+            .alert(state.selectedTabletID == nil ? "Forget all paired tablets?" : "Forget this tablet?",
+                   isPresented: $confirming) {
                 Button("Forget", role: .destructive) { state.onForgetWiFi?() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Connect the tablet over USB to pair it again.")
+                Text("Reconnect over USB to pair again.")
             }
         }
     }
@@ -358,7 +362,7 @@ struct TouchControl: View {
     @ObservedObject var state: AppState
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Toggle("Control Mac from \(state.tabletName)", isOn: $state.touchEnabled)
+            Toggle("Control Mac from tablets", isOn: $state.touchEnabled)
                 .font(.system(size: 11))
             Toggle("Sync text clipboard", isOn: $state.clipboardSyncEnabled)
                 .font(.system(size: 11))
@@ -415,7 +419,7 @@ struct ConnectionPicker: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
-            Picker("", selection: $state.useUSB) {
+            Picker("", selection: Binding(get: { state.useUSB }, set: state.chooseConnection)) {
                 Text("USB first").tag(true)
                 Text("Wi-Fi").tag(false)
             }
@@ -451,6 +455,7 @@ struct DisplayPicker: View {
                 }
             }
             .labelsHidden()
+            .disabled(state.codec == .h264 && state.isRunning && state.tablets.isEmpty)
 
             if !state.availableDisplays.contains(where: \.isVirtual) {
                 Button("Add a virtual display…") {

@@ -45,6 +45,9 @@ final class Settings {
         static let h264AndroidDevices = "h264AndroidDevices"
         static let h264TabletBitrates = "h264TabletBitrates"
         static let h264TabletDisplays = "h264TabletDisplays"
+        static let h264PhysicalDisplays = "h264PhysicalDisplays"
+        static let h264TabletUSB = "h264TabletUSB"
+        static let h264CableDevices = "h264CableDevices"
         static let androidMode = "androidMode"
         static let androidUseUSB = "androidUseUSB"
         static let androidWiFiBitrate = "androidWiFiBitrateKbps"
@@ -203,17 +206,43 @@ final class Settings {
     }
 
     var hasH264Pairing: Bool {
-        read {
-            let android = defaults.bool(forKey: Key.androidMode)
-            let androidDevices = Set(defaults.stringArray(forKey: Key.h264AndroidDevices) ?? [])
-            return (defaults.dictionary(forKey: Key.h264Devices) ?? [:]).keys.contains {
-                androidDevices.contains($0) == android
-            }
-        }
+        read { !(defaults.dictionary(forKey: Key.h264Devices) ?? [:]).isEmpty }
     }
 
     func h264DeviceIsAndroid(_ id: String) -> Bool {
         read { defaults.stringArray(forKey: Key.h264AndroidDevices)?.contains(id) == true }
+    }
+
+    func h264USBPreferred(for id: String?, android: Bool) -> Bool {
+        read {
+            let preferences = defaults.dictionary(forKey: Key.h264TabletUSB) as? [String: Bool]
+            return id.flatMap { preferences?[$0] } ?? defaults.bool(forKey: android ? Key.androidUseUSB : Key.useUSB)
+        }
+    }
+
+    func storeH264USBPreferred(_ preferred: Bool, for id: String?, android: Bool) {
+        write {
+            if let id {
+                var preferences = defaults.dictionary(forKey: Key.h264TabletUSB) as? [String: Bool] ?? [:]
+                preferences[id] = preferred
+                defaults.set(preferences, forKey: Key.h264TabletUSB)
+            } else {
+                defaults.set(preferred, forKey: android ? Key.androidUseUSB : Key.useUSB)
+            }
+        }
+    }
+
+    func h264Device(forCable cable: String) -> String? {
+        read { defaults.dictionary(forKey: Key.h264CableDevices)?[cable] as? String }
+    }
+
+    func storeH264Device(_ id: String, forCable cable: String) {
+        write {
+            var bindings = defaults.dictionary(forKey: Key.h264CableDevices) as? [String: String] ?? [:]
+            if bindings[cable] == id { return }
+            bindings[cable] = id
+            defaults.set(bindings, forKey: Key.h264CableDevices)
+        }
     }
 
     static func h264BitratePresets(android: Bool, link: AppState.Connection) -> [Int] {
@@ -266,6 +295,22 @@ final class Settings {
         }
     }
 
+    func h264PhysicalDisplay(for id: String) -> H264DisplayPreference? {
+        read {
+            let entries = defaults.dictionary(forKey: Key.h264PhysicalDisplays) as? [String: String]
+            return entries?[id].map(H264DisplayPreference.init(identifier:))
+        }
+    }
+
+    func storeH264PhysicalDisplay(_ display: H264DisplayPreference, for id: String) {
+        write {
+            var entries = defaults.dictionary(forKey: Key.h264PhysicalDisplays) as? [String: String] ?? [:]
+            if entries[id] == display.identifier { return }
+            entries[id] = display.identifier
+            defaults.set(entries, forKey: Key.h264PhysicalDisplays)
+        }
+    }
+
     func storeH264Key(_ key: String, for id: String, android: Bool) {
         write {
             var devices = defaults.dictionary(forKey: Key.h264Devices) as? [String: String] ?? [:]
@@ -278,19 +323,18 @@ final class Settings {
         }
     }
 
-    func forgetH264Devices() {
+    func forgetH264Devices(_ id: String? = nil) {
         write {
-            let android = defaults.bool(forKey: Key.androidMode)
-            let androidDevices = Set(defaults.stringArray(forKey: Key.h264AndroidDevices) ?? [])
-            let devices = (defaults.dictionary(forKey: Key.h264Devices) ?? [:]).filter {
-                androidDevices.contains($0.key) != android
-            }
+            let devices = (defaults.dictionary(forKey: Key.h264Devices) ?? [:]).filter { id != nil && $0.key != id }
             defaults.set(devices, forKey: Key.h264Devices)
-            let bitrates = defaults.dictionary(forKey: Key.h264TabletBitrates) ?? [:]
-            defaults.set(bitrates.filter { devices[$0.key] != nil }, forKey: Key.h264TabletBitrates)
-            let displays = defaults.dictionary(forKey: Key.h264TabletDisplays) ?? [:]
-            defaults.set(displays.filter { devices[$0.key] != nil }, forKey: Key.h264TabletDisplays)
-            if android { defaults.removeObject(forKey: Key.h264AndroidDevices) }
+            let android = (defaults.stringArray(forKey: Key.h264AndroidDevices) ?? []).filter { devices[$0] != nil }
+            defaults.set(android, forKey: Key.h264AndroidDevices)
+            for key in [Key.h264TabletBitrates, Key.h264TabletDisplays, Key.h264PhysicalDisplays, Key.h264TabletUSB] {
+                let profiles = defaults.dictionary(forKey: key) ?? [:]
+                defaults.set(profiles.filter { devices[$0.key] != nil }, forKey: key)
+            }
+            let cables = defaults.dictionary(forKey: Key.h264CableDevices) as? [String: String] ?? [:]
+            defaults.set(cables.filter { devices[$0.value] != nil }, forKey: Key.h264CableDevices)
         }
     }
 

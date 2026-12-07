@@ -10,7 +10,25 @@ import AppKit
 final class Engine {
 
     private var server: StreamServer?
-    private var h264: H264Host?
+    private final class TabletSession {
+        let host: H264Host
+        var waiting = false
+        var battery: IPadBatteryStatus?
+        var rates: H264Bitrates
+        var fps = 0.0
+        var decodeMS = 0.0
+        var mbps = 0.0
+
+        init(_ host: H264Host) {
+            self.host = host
+            rates = Settings.shared.h264Bitrates(for: host.client.deviceID, android: host.client.isAndroid)
+        }
+    }
+
+    private var h264: H264Transport?
+    private var tablets: [String: TabletSession] = [:]
+    private var preferredTabletID: String?
+    private var selectedTablet: TabletSession? { state?.selectedTabletID.flatMap { tablets[$0] } }
     private var transitioning = false
     var usbDevice: String?
     var androidStream: AndroidStreamProfile?
@@ -69,11 +87,12 @@ final class Engine {
     }
 
     func refreshDisplayList() async {
-        guard state != nil, !captureSuspended, CGPreflightScreenCaptureAccess(),
+        guard !captureSuspended, CGPreflightScreenCaptureAccess(),
               let current = try? await ScreenCaptureEngine.availableDisplays(), !captureSuspended else { return }
         let active = current.filter { CGDisplayIsActive($0.displayID) != 0 }
+        displays = active
         publishDisplayList(active)
-        if let h264 { publishRemoteDisplayList(active, to: h264) }
+        for tablet in tablets.values { publishRemoteDisplayList(active, to: tablet.host) }
     }
 
     private func publishDisplayList(_ displays: [SCDisplay]) {
@@ -137,14 +156,8 @@ final class Engine {
         }
 
         let physical = options.filter { !$0.isVirtual }
-        let saved = Settings.shared.lastPhysicalDisplay
-        let previous = physical.first { option in
-            guard let saved, let uuid = CGDisplayCreateUUIDFromDisplayID(option.id)?.takeRetainedValue() else {
-                return false
-            }
-            return CFUUIDCreateString(nil, uuid) as String == saved
-        }
-        host.updateDisplayOptions(options, lastPhysical: previous?.id ?? physical.first?.id ?? 0)
+        let previous = Settings.shared.h264PhysicalDisplay(for: host.client.deviceID)?.activeDisplay()
+        host.updateDisplayOptions(options, lastPhysical: previous ?? physical.first?.id ?? 0)
     }
 
     // MARK: - Start / stop
@@ -186,16 +199,15 @@ final class Engine {
         // remain in memory even when their capture source has disappeared.
         try await loadDisplays()
         try checkCaptureMayStart()
-        let display = try displayForCapture()
-        rememberDisplay(display)
         let settings = Settings.shared
-
         linkMode = settings.useUSB ? .usb : .wifi
         if settings.codec == .h264 {
-            // H.264 fits the display's logical size to the iPad's pixel budget.
-            try await startH264(display: display, scale: settings.scale)
+            if !usesTabletDisplay || androidStream != nil { _ = try displayForCapture() }
+            try startH264()
             return
         }
+        let display = try displayForCapture()
+        rememberDisplay(display)
 
         // Keep the legacy JPEG stream's HiDPI scaling behavior.
         let requestedScale = settings.scale
@@ -282,116 +294,202 @@ final class Engine {
         Log.info("Mirroring started: \(width)×\(height) @ \(settings.fps) fps")
     }
 
-    private func startH264(display: SCDisplay, scale: Double) async throws {
-        let settings = Settings.shared
-        let virtualDisplayID = isVirtualDisplay(display) ? display.displayID : pickVirtualDisplay()?.displayID
-        let host = H264Host(display: display, virtualDisplayID: virtualDisplayID, scale: scale,
-                            fps: settings.fps, wifiFPS: androidStream == nil && !settings.androidMode ? settings.wifiFPS : settings.fps,
-                            usbPreferred: androidStream?.link.usesUSB ?? settings.useUSB, touchEnabled: settings.touchEnabled,
-                            device: usbDevice, androidStream: androidStream, androidMode: settings.androidMode,
-                            androidListenerPort: androidListenerPort, usesTabletDisplay: usesTabletDisplay)
-        h264 = host
-        publishRemoteDisplayList(displays, to: host)
-        host.onLink = { [weak self, weak host] link in
+    private func startH264() throws {
+        let transport = H264Transport(device: usbDevice, androidLink: androidStream?.link, wifiPort: androidListenerPort)
+        h264 = transport
+        transport.onConnect = { [weak self, weak transport] client in
             DispatchQueue.main.async {
-                guard let self, let host, self.h264 === host else { return }
-                self.state?.clientCount = link == nil ? 0 : 1
-                self.state?.iPadBattery = nil
-                if let link { self.state?.connection = link }
-                self.state?.frameSize = host.frameSize
-                self.state?.h264Paired = Settings.shared.hasH264Pairing
+                guard let self, let transport, self.h264 === transport else { return }
+                Task { await self.startTablet(client, transport: transport) }
             }
         }
-        host.onBatteryStatus = { [weak self, weak host] battery in
+        transport.onDisconnect = { [weak self, weak transport] client in
             DispatchQueue.main.async {
-                guard let self, let host, self.h264 === host,
-                      let state = self.state, state.iPadBattery != battery else { return }
-                state.iPadBattery = battery
+                guard let self, let transport, self.h264 === transport,
+                      let session = self.tablets[client.deviceID], session.host.client === client else { return }
+                self.tablets.removeValue(forKey: client.deviceID)
+                self.publishTablets()
+                Task { await session.host.stop() }
             }
         }
-        host.onModeRequest = { [weak self, weak host] preferred in
-            Task { @MainActor in
-                guard let self, let host, self.h264 === host else { return }
-                self.setLinkMode(preferred ? .usb : .wifi)
-            }
-        }
-        host.onSystemAudioChanged = { [weak self, weak host] enabled in
+        transport.onModeChanged = { [weak self, weak transport] client, preferred in
             DispatchQueue.main.async {
-                guard let self, let host, self.h264 === host else { return }
-                self.state?.systemAudioEnabled = enabled
+                guard let self, let transport, self.h264 === transport,
+                      self.selectedTablet?.host.client === client else { return }
+                self.state?.useUSB = preferred
             }
         }
-        host.onDisplayRequest = { [weak self, weak host] target, request in
-            Task { @MainActor in
-                guard let self, let host else { return }
-                await self.switchRemoteDisplay(to: target, host: host, preferredVirtual: virtualDisplayID, request: request)
-            }
-        }
-        host.onDisplayWaiting = { [weak self, weak host] waiting in
+        transport.onError = { [weak self, weak transport] error in
+            Log.error(error)
             DispatchQueue.main.async {
-                guard let self, let host, self.h264 === host else { return }
-                self.state?.waitingForTabletDisplay = waiting
-            }
-        }
-        host.onBitrates = { [weak self, weak host] rates in
-            DispatchQueue.main.async {
-                guard let self, let host, self.h264 === host else { return }
-                self.state?.h264Bitrates = rates
-            }
-        }
-        host.onStats = { [weak self, weak host] fps, decode, mbps in
-            Task { @MainActor in
-                guard let self, let host, self.h264 === host else { return }
-                self.state?.decodeMS = decode
-                self.state?.recordSample(fps: fps, quality: 0, mbps: mbps)
-            }
-        }
-        host.onError = { [weak self, weak host] message in
-            Log.error(message)
-            Task { @MainActor in
-                guard let self, let host, self.h264 === host else { return }
-                self.state?.statusText = message
-            }
-        }
-        host.onCaptureStopped = { [weak self, weak host] error in
-            Task { @MainActor in
-                guard let self, let host, self.h264 === host else { return }
-                await self.captureStopped(error)
+                guard let self, let transport, self.h264 === transport else { return }
+                self.state?.statusText = error
             }
         }
         do {
-            try await host.start()
-            try checkCaptureMayStart()
+            try transport.start()
         } catch {
             h264 = nil
-            state?.iPadBattery = nil
-            await host.stop()
+            transport.stop()
             throw error
         }
-        state?.frameSize = host.frameSize
-        state?.connection = settings.useUSB ? .usb : .wifi
-        state?.h264Paired = settings.hasH264Pairing
+        state?.h264Paired = Settings.shared.hasH264Pairing
         state?.isRunning = true
         state?.statusText = ""
         isRunning = true
     }
 
-    private func switchRemoteDisplay(to target: RemoteDisplaySource, host: H264Host,
-                                     preferredVirtual: CGDirectDisplayID?, request: UInt) async {
-        while transitioning && h264 === host && !captureSuspended && !needsRebuild {
-            try? await Task.sleep(for: .milliseconds(50))
+    private func startTablet(_ client: H264Transport.Client, transport: H264Transport) async {
+        let id = client.deviceID
+        do {
+            let available = try await ScreenCaptureEngine.availableDisplays().filter { CGDisplayIsActive($0.displayID) != 0 }
+            guard h264 === transport, !captureSuspended, !needsRebuild, client.queue.sync(execute: { client.connected })
+            else { return }
+            displays = available
+            publishDisplayList(available)
+            let settings = Settings.shared
+            let display: SCDisplay
+            if usesTabletDisplay && androidStream == nil {
+                let saved = settings.h264Display(for: id)?.activeDisplay()
+                let main = CGMainDisplayID()
+                guard let selected = available.first(where: { $0.displayID == saved })
+                    ?? available.first(where: { $0.displayID == main }) else { throw EngineError.noDisplay }
+                display = selected
+            } else {
+                display = try displayForCapture()
+            }
+            let host = H264Host(client: client, display: display, virtualDisplayID: pickVirtualDisplay()?.displayID,
+                                scale: settings.scale, fps: settings.fps, wifiFPS: settings.wifiFPS,
+                                touchEnabled: settings.touchEnabled, androidStream: androidStream,
+                                usesTabletDisplay: usesTabletDisplay)
+            let session = TabletSession(host)
+            if let previous = tablets.updateValue(session, forKey: id) { await previous.host.stop() }
+            configureTablet(session)
+            publishRemoteDisplayList(available, to: host)
+            publishTablets()
+            try await host.start()
+        } catch {
+            client.queue.sync { client.disconnect() }
+            if !(error is CancellationError) {
+                Log.error("Could not start tablet capture: \(error.localizedDescription)")
+            }
         }
-        guard h264 === host, isRunning, !transitioning, !captureSuspended, !needsRebuild else {
+    }
+
+    private func configureTablet(_ session: TabletSession) {
+        let host = session.host
+        let id = host.client.deviceID
+        host.onBatteryStatus = { [weak self, weak session] battery in
+            DispatchQueue.main.async {
+                guard let self, let session, self.tablets[id] === session else { return }
+                session.battery = battery
+                if self.selectedTablet === session, self.state?.iPadBattery != battery {
+                    self.state?.iPadBattery = battery
+                }
+            }
+        }
+        host.onSystemAudioChanged = { [weak self, weak session] enabled in
+            DispatchQueue.main.async {
+                guard let self, let session, self.tablets[id] === session else { return }
+                self.setSystemAudioEnabled(enabled)
+            }
+        }
+        host.onDisplayRequest = { [weak self, weak session] target, request in
+            Task { @MainActor in
+                guard let self, let session else { return }
+                await self.switchRemoteDisplay(to: target, session: session, request: request)
+            }
+        }
+        host.onDisplayWaiting = { [weak self, weak session] waiting in
+            DispatchQueue.main.async {
+                guard let self, let session, self.tablets[id] === session else { return }
+                session.waiting = waiting
+                if self.selectedTablet === session { self.state?.waitingForTabletDisplay = waiting }
+            }
+        }
+        host.onBitrates = { [weak self, weak session] rates in
+            DispatchQueue.main.async {
+                guard let self, let session, self.tablets[id] === session else { return }
+                session.rates = rates
+                if self.selectedTablet === session { self.state?.h264Bitrates = rates }
+            }
+        }
+        host.onStats = { [weak self, weak session] fps, decode, mbps in
+            DispatchQueue.main.async {
+                guard let self, let session, self.tablets[id] === session else { return }
+                session.fps = fps
+                session.decodeMS = decode
+                session.mbps = mbps
+                if self.selectedTablet === session {
+                    self.state?.decodeMS = decode
+                    self.state?.recordSample(fps: fps, quality: 0, mbps: mbps)
+                }
+            }
+        }
+        host.onError = { [weak self, weak session] message in
+            Log.error(message)
+            DispatchQueue.main.async {
+                guard let self, let session, self.selectedTablet === session else { return }
+                self.state?.statusText = message
+            }
+        }
+        host.onCaptureStopped = { [weak self, weak session] error in
+            Task { @MainActor in
+                guard let self, let session, self.tablets[id] === session, !self.captureSuspended else { return }
+                if self.isIntentionalStop(error) {
+                    await self.captureStopped(error)
+                } else {
+                    // The affected tablet reconnects and waits for its own saved source.
+                    session.host.stopTransport()
+                }
+            }
+        }
+    }
+
+    func selectTablet(_ id: String) {
+        guard tablets[id] != nil else { return }
+        preferredTabletID = id
+        publishTablets()
+    }
+
+    private func publishTablets() {
+        guard let state else { return }
+        let clients = tablets.values.map { $0.host.client }.sorted { $0.deviceID < $1.deviceID }
+        state.tablets = clients.map {
+            AppState.Tablet(id: $0.deviceID, android: $0.isAndroid, connection: $0.link)
+        }
+        let old = state.selectedTabletID
+        let selected = preferredTabletID.flatMap { tablets[$0] == nil ? nil : $0 } ?? clients.first?.deviceID
+        if preferredTabletID == nil { preferredTabletID = selected }
+        state.selectedTabletID = selected
+        state.clientCount = clients.count
+        state.h264Paired = Settings.shared.hasH264Pairing
+        if old != selected { state.fpsHistory = [] }
+        let session = selectedTablet
+        state.iPadBattery = session?.battery
+        state.waitingForTabletDisplay = session?.waiting ?? false
+        state.useUSB = androidStream?.link.usesUSB ?? Settings.shared.h264USBPreferred(for: selected, android: state.androidMode)
+        state.h264Bitrates = session?.rates ?? Settings.shared.h264Bitrates(for: nil, android: state.androidMode)
+        state.connection = session?.host.client.link ?? (state.useUSB ? .usb : .wifi)
+        state.frameSize = session?.host.frameSize ?? .zero
+        state.selectedDisplayID = session?.host.displayID ?? Settings.shared.displayID
+        state.decodeMS = session?.decodeMS ?? 0
+        state.currentFPS = session?.fps ?? 0
+        state.megabitsPerSecond = session?.mbps ?? 0
+    }
+
+    private func switchRemoteDisplay(to target: RemoteDisplaySource, session: TabletSession, request: UInt) async {
+        let host = session.host
+        let id = host.client.deviceID
+        guard tablets[id] === session, !captureSuspended, !needsRebuild else {
             host.rejectDisplaySwitch(request)
             return
         }
-        transitioning = true
-        defer { transitioning = false }
         do {
             let available = try await ScreenCaptureEngine.availableDisplays().filter {
                 CGDisplayIsActive($0.displayID) != 0
             }
-            let virtual = available.first { $0.displayID == preferredVirtual && isVirtualDisplay($0) }
+            let virtual = available.first { $0.displayID == host.displayID && isVirtualDisplay($0) }
                 ?? available.first(where: isVirtualDisplay)
             let selected: SCDisplay?
             switch target {
@@ -404,24 +502,26 @@ final class Engine {
             case .id(let id):
                 selected = available.first { $0.displayID == id }
             }
-            guard h264 === host, !captureSuspended, !needsRebuild else {
+            guard tablets[id] === session, !captureSuspended, !needsRebuild else {
                 host.rejectDisplaySwitch(request)
                 return
             }
+            displays = available
+            publishDisplayList(available)
             guard let display = selected else {
-                publishDisplayList(available)
                 publishRemoteDisplayList(available, to: host)
                 host.rejectDisplaySwitch(request)
                 return
             }
             let scale = CGDisplayIsBuiltin(display.displayID) != 0 ? 1 : Settings.shared.scale
             let size = try await host.switchDisplay(display, scale: scale, virtualDisplayID: virtual?.displayID, request: request)
-            guard h264 === host, !captureSuspended, !needsRebuild else { return }
-            rememberDisplay(display, persist: true)
-            publishDisplayList(available)
+            guard tablets[id] === session, !captureSuspended, !needsRebuild else { return }
             publishRemoteDisplayList(available, to: host)
-            state?.frameSize = size
-            state?.statusText = ""
+            if selectedTablet === session {
+                state?.selectedDisplayID = display.displayID
+                state?.frameSize = size
+                state?.statusText = ""
+            }
         } catch {
             host.rejectDisplaySwitch(request)
             Log.error("Could not switch the H.264 source: \(error.localizedDescription)")
@@ -431,26 +531,29 @@ final class Engine {
     func stopBeforeQuit() {
         wantsStreaming = false
         recoveryTask?.cancel()
-        h264?.stopTransport()
+        h264?.stop()
         if let iproxy, iproxy.isRunning { iproxy.terminate() }
         server?.stop()
     }
 
     func applyTouchInput() {
-        h264?.setTouchEnabled(Settings.shared.touchEnabled)
+        for tablet in tablets.values { tablet.host.setTouchEnabled(Settings.shared.touchEnabled) }
     }
 
     func setSystemAudioEnabled(_ enabled: Bool) {
-        if let h264 { h264.setSystemAudioEnabled(enabled) } else { Settings.shared.systemAudioEnabled = enabled }
+        Settings.shared.systemAudioEnabled = enabled
+        state?.systemAudioEnabled = enabled
+        for tablet in tablets.values { tablet.host.setSystemAudioEnabled(enabled) }
     }
 
     func applyClipboardSync() {
-        h264?.refreshClipboardSync()
+        for tablet in tablets.values { tablet.host.refreshClipboardSync() }
     }
 
     func forgetH264Pairing() {
-        if let h264 { h264.forgetPairedDevices() } else { Settings.shared.forgetH264Devices() }
-        state?.h264Paired = false
+        let id = state?.selectedTabletID
+        if let h264 { h264.forgetPairing(id) } else { Settings.shared.forgetH264Devices(id) }
+        state?.h264Paired = Settings.shared.hasH264Pairing
     }
 
     func stop() async {
@@ -471,12 +574,13 @@ final class Engine {
         transitioning = true
         isRunning = false
         defer { transitioning = false }
-        if let host = h264 {
+        if let transport = h264 {
             h264 = nil
-            state?.iPadBattery = nil
-            state?.waitingForTabletDisplay = false
-            state?.h264Bitrates = Settings.shared.h264Bitrates(for: nil, android: Settings.shared.androidMode)
-            await host.stop()
+            transport.stop()
+            let sessions = Array(tablets.values)
+            tablets.removeAll()
+            publishTablets()
+            for session in sessions { await session.host.stop() }
         }
 
         healthTimer?.invalidate()
@@ -507,13 +611,15 @@ final class Engine {
     /// Frame rate can change without interrupting the stream.
     func applyFrameRate() async {
         let fps = Settings.shared.fps
-        h264?.updateFPS(fps, wifiFPS: androidStream == nil && !Settings.shared.androidMode ? Settings.shared.wifiFPS : fps)
+        for tablet in tablets.values {
+            tablet.host.updateFPS(fps, wifiFPS: tablet.host.client.isAndroid ? fps : Settings.shared.wifiFPS)
+        }
         await capture?.updateFrameRate(fps)
     }
 
     func applyBitrate(_ rate: Int, link: AppState.Connection) {
-        if let h264 {
-            h264.selectBitrate(rate, link: link)
+        if let tablet = selectedTablet {
+            tablet.host.selectBitrate(rate, link: link)
         } else {
             let settings = Settings.shared
             settings.storeH264Bitrate(rate, for: nil, android: settings.androidMode, link: link)
@@ -521,10 +627,10 @@ final class Engine {
         }
     }
 
-    func applyDisplaySelection() async {
-        if let h264, let id = state?.selectedDisplayID, id != 0 {
-            h264.selectDisplayFromMac(id)
-        } else {
+    func applyDisplaySelection(_ id: UInt32) async {
+        if let tablet = selectedTablet, id != 0 {
+            tablet.host.selectDisplayFromMac(id)
+        } else if h264 == nil {
             await applyScale()
         }
     }
@@ -552,7 +658,16 @@ final class Engine {
 
     /// The Wi-Fi/USB picker on the Mac changed.
     func applyConnectionMode() async {
-        setLinkMode(Settings.shared.useUSB ? .usb : .wifi)
+        guard let state else { return }
+        if state.codec == .h264 {
+            if let tablet = selectedTablet {
+                tablet.host.setUSBPreferred(state.useUSB)
+            } else {
+                Settings.shared.storeH264USBPreferred(state.useUSB, for: nil, android: state.androidMode)
+            }
+        } else {
+            setLinkMode(state.useUSB ? .usb : .wifi)
+        }
     }
 
     /// Switches the link mode on both sides without restarting the stream.
@@ -564,13 +679,10 @@ final class Engine {
         guard newMode != linkMode else { return }
         linkMode = newMode
 
-        // Keep the stored setting and the Mac's picker in line. Setting the
-        // picker calls back into applyConnectionMode, which the guard above
-        // turns into a no-op.
+        // Keep the JPEG preference and its picker in sync.
         Settings.shared.useUSB = (newMode == .usb)
         if state?.useUSB != (newMode == .usb) { state?.useUSB = (newMode == .usb) }
 
-        h264?.setUSBPreferred(newMode == .usb)
         guard isRunning, let server else { return }
         server.setMode(newMode)
         capture?.useDeepQueueThresholds(newMode == .usb)
@@ -665,7 +777,7 @@ final class Engine {
     }
 
     private func interruptTransport() {
-        h264?.stopTransport()
+        h264?.stop()
         server?.stop()
     }
 

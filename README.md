@@ -114,9 +114,15 @@ needs refreshing, run `su mobile -c /usr/bin/uicache` on the iPad. Open
 ## First connection
 
 1. In the Mac app, select **H.264** and **USB first**. Start streaming.
-2. Open the iPad app and connect the cable. The Mac shows **Wi-Fi paired**
-   after the first USB pairing. Both devices need to be on a network that
-   lets them reach each other for wireless streaming.
+2. Open RePadoMac on a tablet and connect its USB cable. Pair each tablet
+   this way once to use encrypted Wi-Fi. Both devices need to be on a network
+   that lets them reach each other for wireless streaming.
+
+One Mac app can stream to multiple iPads and Android tablets at the same
+time over USB or encrypted Wi-Fi. When several are connected, the Mac's
+**Tablet** picker selects whose display, connection and bitrate settings
+you want to edit. Each tablet can display a different screen, or several
+can mirror the same screen. Each stream has its own encoder and bandwidth.
 
 The first USB connection mirrors the main Mac screen. Each tablet remembers
 its last selected screen and can switch between all available displays.
@@ -279,9 +285,11 @@ authenticated with AES-CBC and HMAC-SHA256.
   display is unavailable. The tablet can send `d` with a single byte of
   value 2 to open the main Mac screen.
 
-Wi-Fi advertises `_ips-h264._tcp` on TCP port 19778. The USB tunnel binds to
-loopback on port 19777. The Mac's **Forget** button clears wireless pairing.
-Reconnect over the cable to pair again.
+Wi-Fi advertises `_ips-h264._tcp` on TCP port 19778. Each wired tablet listens
+on its own loopback port 19777. The Mac creates a local forward for each
+attached device. **Forget** clears the selected tablet's pairing and
+profiles, or all pairings when no tablet is connected. Reconnect over the
+cable to pair again.
 [Host transport](Sources/ipadscreen/H264Transport.swift) · [Packet framing and encryption](Sources/ipadscreen/H264Channel.swift)
 
 ## JPEG / Safari fallback

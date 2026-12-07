@@ -300,7 +300,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.targetFPS = Settings.shared.fps
         state.useUSB = Settings.shared.useUSB
         state.codec = Settings.shared.codec
-        state.androidMode = Settings.shared.androidMode
         state.scale = Settings.shared.scale
 
         // --list and --headless run without UI; close the window that
@@ -377,10 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onCodecChanged = { [weak self] in
             Task { @MainActor in await self?.engine.applyScale() }
         }
-        state.onTabletChanged = { [weak self] in
-            self?.state.h264Paired = Settings.shared.hasH264Pairing
-            Task { @MainActor in await self?.engine.applyScale() }
-        }
+        state.onTabletChanged = { [weak self] in self?.engine.selectTablet($0) }
         state.onBitrateChanged = { [weak self] link, rate in self?.engine.applyBitrate(rate, link: link) }
         state.onTouchChanged = { [weak self] in self?.engine.applyTouchInput() }
         state.onSystemAudioChanged = { [weak self] enabled in self?.engine.setSystemAudioEnabled(enabled) }
@@ -392,8 +388,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onScaleChanged = { [weak self] in
             Task { @MainActor in await self?.engine.applyScale() }
         }
-        state.onDisplayChanged = { [weak self] in
-            Task { @MainActor in await self?.engine.applyDisplaySelection() }
+        state.onDisplayChanged = { [weak self] id in
+            Task { @MainActor in await self?.engine.applyDisplaySelection(id) }
         }
         state.onConnectionModeChanged = { [weak self] in
             Task { @MainActor in await self?.engine.applyConnectionMode() }
@@ -532,9 +528,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } else if options.androidMode {
                 let port = options.port ?? H264Wire.wifiPort
-                print("Open RePadoMac on Android and pair over USB. Wi-Fi listens on \(port).")
+                print("Open RePadoMac on each tablet and pair over USB. Wi-Fi listens on \(port).")
             } else {
-                print("Open RePadoMac on the iPad. Connect USB once to enable Wi-Fi pairing.")
+                print("Open RePadoMac on each tablet. Connect USB once per tablet to enable Wi-Fi.")
             }
             print("Press Ctrl-C to stop")
 

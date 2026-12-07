@@ -20,10 +20,14 @@ requires Android 8 or later and uses the tablet's hardware H.264 decoder.
    adb -d install -r build/android/RePadoMac-Android.apk
    ```
 
-4. Open RePadoMac on both devices. In the Mac app, choose **H.264**, select
-   **Android** under **Tablet**, then choose **USB first** and start streaming.
+4. Open RePadoMac on both devices. In the Mac app, choose **H.264** and start
+   streaming. Connect the tablet over USB with USB debugging enabled.
    The first USB connection pairs the tablet for Wi-Fi and mirrors the main
    Mac screen.
+
+The same Mac app can stream to Android and iPad at the same time. Choose
+the connected tablet under **Tablet** on the Mac to edit that stream's
+display, connection or bitrate.
 
 Leave both devices on the same reachable network for automatic fallback to
 encrypted Wi-Fi. Connect the cable again to return to USB. On the tablet,

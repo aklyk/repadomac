@@ -21,9 +21,20 @@ final class AppState: ObservableObject {
         case wifi = "Wi-Fi"
     }
 
+    struct Tablet: Identifiable {
+        let id: String
+        let android: Bool
+        let connection: Connection
+
+        var typeName: String { android ? "Android" : "iPad" }
+        var label: String { "\(typeName) \(id.suffix(4).uppercased()) · \(connection.rawValue)" }
+    }
+
     // Status
     @Published var isRunning = false
     @Published var clientCount = 0
+    @Published var tablets: [Tablet] = []
+    @Published var selectedTabletID: String?
     @Published var connection: Connection = .wifi
     @Published var iPadBattery: IPadBatteryStatus?
     @Published private(set) var accessibilityAllowed = AXIsProcessTrusted()
@@ -49,8 +60,12 @@ final class AppState: ObservableObject {
     @Published var targetFPS: Int {
         didSet { Settings.shared.fps = targetFPS; onSettingsChanged?() }
     }
-    @Published var useUSB: Bool {
-        didSet { Settings.shared.useUSB = useUSB; onConnectionModeChanged?() }
+    @Published var useUSB: Bool
+
+    func chooseConnection(_ usb: Bool) {
+        guard useUSB != usb else { return }
+        useUSB = usb
+        onConnectionModeChanged?()
     }
     @Published var codec: ScreenCodec {
         didSet {
@@ -60,15 +75,7 @@ final class AppState: ObservableObject {
             onCodecChanged?()
         }
     }
-    @Published var androidMode = Settings.shared.androidMode {
-        didSet {
-            guard oldValue != androidMode else { return }
-            Settings.shared.androidMode = androidMode
-            h264Bitrates = Settings.shared.h264Bitrates(for: nil, android: androidMode)
-            refreshConnectionPreference()
-            onTabletChanged?()
-        }
-    }
+    var androidMode: Bool { tablets.first { $0.id == selectedTabletID }?.android ?? Settings.shared.androidMode }
     var tabletName: String { androidMode ? "Android" : "iPad" }
     @Published var h264Bitrates = Settings.shared.h264Bitrates(for: nil, android: Settings.shared.androidMode)
     @Published var wifiFPS: Int {
@@ -99,10 +106,12 @@ final class AppState: ObservableObject {
     @Published var selectedDisplayID: UInt32 = 0
 
     func chooseDisplay(_ id: UInt32) {
-        guard selectedDisplayID != id else { return }
-        selectedDisplayID = id
-        if !isRunning || codec != .h264 { Settings.shared.displayID = id }
-        onDisplayChanged?()
+        guard selectedDisplayID != id || waitingForTabletDisplay else { return }
+        if !isRunning || codec != .h264 {
+            selectedDisplayID = id
+            Settings.shared.displayID = id
+        }
+        onDisplayChanged?(id)
     }
 
     func refreshAccessibilityPermission() {
@@ -123,12 +132,12 @@ final class AppState: ObservableObject {
     // Actions; wired up by AppDelegate.
     var onSettingsChanged: (() -> Void)?
     var onScaleChanged: (() -> Void)?
-    var onDisplayChanged: (() -> Void)?
+    var onDisplayChanged: ((UInt32) -> Void)?
     var onConnectionModeChanged: (() -> Void)?
     var onStartStop: ((Bool) -> Void)?
     var onRegenerateCode: (() -> Void)?
     var onCodecChanged: (() -> Void)?
-    var onTabletChanged: (() -> Void)?
+    var onTabletChanged: ((String) -> Void)?
     var onBitrateChanged: ((Connection, Int) -> Void)?
     var onTouchChanged: (() -> Void)?
     var onSystemAudioChanged: ((Bool) -> Void)?

@@ -35,171 +35,243 @@ struct AndroidStreamProfile {
     }
 }
 
-/// Both Network.framework and the encoder run on the same serial queue.
+/// Authenticates each tablet and routes its records to a separate capture session.
 final class H264Transport {
-    private final class Peer {
-        let link: NWConnection
-        let usb: Bool
+    fileprivate final class Peer {
+        let connection: NWConnection
+        let cable: H264USBCables.Endpoint?
         var lastHeard = DispatchTime.now()
         var bytes = Data()
         var channel: H264Channel?
         var expectedProof: String?
-        var ready = false
         var remoteControls = false
         var deviceID: String?
 
-        init(link: NWConnection, usb: Bool) { self.link = link; self.usb = usb }
+        init(connection: NWConnection, cable: H264USBCables.Endpoint?) {
+            self.connection = connection
+            self.cable = cable
+        }
     }
 
-    private let queue: DispatchQueue
+    final class Client {
+        let deviceID: String
+        let isAndroid: Bool
+        let link: AppState.Connection
+        let queue: DispatchQueue
+        fileprivate weak var transport: H264Transport?
+        fileprivate let peer: Peer
+        fileprivate var buffered: [(UInt8, Data)] = []
+        fileprivate var bufferedBytes = 0
+        fileprivate var receive: ((UInt8, Data) -> Void)?
+
+        fileprivate init(id: String, android: Bool, peer: Peer, transport: H264Transport) {
+            deviceID = id
+            isAndroid = android
+            link = peer.cable == nil ? .wifi : .usb
+            queue = transport.queue
+            self.transport = transport
+            self.peer = peer
+        }
+
+        // Used on the transport queue.
+        var connected: Bool { transport?.clients[deviceID] === self }
+
+        func beginReceiving(_ receive: @escaping (UInt8, Data) -> Void) {
+            self.receive = receive
+            let records = buffered
+            discardBufferedRecords()
+            for (kind, body) in records where connected { receive(kind, body) }
+        }
+
+        fileprivate func deliver(_ kind: UInt8, _ body: Data) {
+            if let receive {
+                receive(kind, body)
+            } else if buffered.count < 64, bufferedBytes + body.count <= 256 * 1024 {
+                buffered.append((kind, body))
+                bufferedBytes += body.count
+            } else {
+                disconnect()
+            }
+        }
+
+        fileprivate func discardBufferedRecords() {
+            buffered.removeAll()
+            bufferedBytes = 0
+        }
+
+        @discardableResult
+        func send(_ kind: UInt8, _ data: Data = Data()) -> Int {
+            guard connected else { return 0 }
+            return transport?.send(kind, data, to: peer) ?? 0
+        }
+
+        func disconnect() {
+            transport?.close(peer)
+        }
+
+        func setUSBPreferred(_ preferred: Bool) {
+            transport?.setUSBPreferred(preferred, for: self)
+        }
+
+        func routePointer(to mouse: MouseInput, begins: Bool) -> Bool {
+            guard let transport, connected else { return false }
+            if transport.pointerOwner === mouse { return true }
+            guard begins else { return false }
+            transport.pointerOwner?.releaseInputs()
+            transport.pointerOwner = mouse
+            return true
+        }
+    }
+
+    let queue = DispatchQueue(label: "ipadscreen.h264", qos: .userInteractive)
     private let device: String?
     private let androidLink: AndroidStreamProfile.Link?
-    private let androidMode: Bool
     private let wifiPort: UInt16
-    private var androidCable: AndroidCable?
+    private var cables: H264USBCables?
     private var listener: NWListener?
-    private var proxy: Process?
+    private var watchdog: DispatchSourceTimer?
     private var peers: [ObjectIdentifier: Peer] = [:]
-    private var active: Peer?
-    private var usbPreferred: Bool
+    private var clients: [String: Client] = [:]
+    private var delayedUSBStops: [String: DispatchWorkItem] = [:]
+    private weak var pointerOwner: MouseInput?
     private var stopped = false
-    var activeDeviceID: String? { active?.deviceID }
+    private var heartbeats = 0
 
-    var onLink: ((AppState.Connection?) -> Void)?
-    var onControl: ((UInt8, Data) -> Void)?
-    var onModeRequest: ((Bool) -> Void)?
+    var onConnect: ((Client) -> Void)?
+    var onDisconnect: ((Client) -> Void)?
+    var onModeChanged: ((Client, Bool) -> Void)?
     var onError: ((String) -> Void)?
 
-    init(queue: DispatchQueue, usbPreferred: Bool, device: String?, androidLink: AndroidStreamProfile.Link? = nil,
-         androidMode: Bool = false, androidListenerPort: UInt16? = nil) {
-        self.queue = queue
-        self.usbPreferred = usbPreferred
+    init(device: String?, androidLink: AndroidStreamProfile.Link? = nil, wifiPort: UInt16? = nil) {
         self.device = device
         self.androidLink = androidLink
-        self.androidMode = androidMode
-        wifiPort = androidListenerPort ?? (androidLink == nil ? H264Wire.wifiPort : AndroidStreamProfile.Link.wifiPort)
+        self.wifiPort = wifiPort ?? (androidLink == nil ? H264Wire.wifiPort : AndroidStreamProfile.Link.wifiPort)
     }
 
     func start() throws {
-        if case .usb = androidLink {
+        try queue.sync {
+            if case .usb = androidLink {
+                // The benchmark accepts an externally managed ADB forward.
+            } else {
+                let parameters = NWParameters.tcp
+                parameters.allowLocalEndpointReuse = true
+                if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ip.version = .v4 }
+                if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options { tcp.noDelay = true }
+                let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: wifiPort)!)
+                if androidLink == nil { listener.service = NWListener.Service(type: H264Wire.service) }
+                listener.stateUpdateHandler = { [weak self] state in
+                    if case let .failed(error) = state { self?.onError?("Wi-Fi listener: \(error.localizedDescription)") }
+                }
+                listener.newConnectionHandler = { [weak self] link in self?.add(link, cable: nil) }
+                self.listener = listener
+                listener.start(queue: queue)
+            }
             maintainUSB()
-            return
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 1, repeating: .seconds(1))
+            timer.setEventHandler { [weak self] in self?.tick() }
+            watchdog = timer
+            timer.resume()
         }
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
-        if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ip.version = .v4 }
-        if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options { tcp.noDelay = true }
-
-        let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: wifiPort)!)
-        if androidLink == nil { listener.service = NWListener.Service(type: H264Wire.service) }
-        listener.stateUpdateHandler = { [weak self] state in
-            if case let .failed(error) = state { self?.onError?("Wi-Fi listener: \(error.localizedDescription)") }
-        }
-        listener.newConnectionHandler = { [weak self] link in self?.add(link, usb: false) }
-        self.listener = listener
-        listener.start(queue: queue)
-        maintainUSB()
     }
 
     func stop() {
-        stopped = true
-        listener?.cancel()
-        listener = nil
-        stopAndroidCable()
-        if let proxy, proxy.isRunning { proxy.terminate() }
-        proxy = nil
-        for peer in Array(peers.values) { close(peer) }
-    }
-
-    func setUSBPreferred(_ preferred: Bool) {
-        guard usbPreferred != preferred else { return }
-        usbPreferred = preferred
-        sendMode()
-        if preferred {
-            maintainUSB()
-        } else {
-            // Let the selector state reach the cable client before handing it off.
-            queue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
-                guard let self, !self.usbPreferred else { return }
-                for peer in Array(self.peers.values) where peer.usb { self.close(peer) }
-                self.stopAndroidCable()
-                if let proxy = self.proxy, proxy.isRunning { proxy.terminate() }
-                self.proxy = nil
-            }
+        queue.sync {
+            guard !stopped else { return }
+            stopped = true
+            watchdog?.cancel()
+            watchdog = nil
+            listener?.cancel()
+            listener = nil
+            cables?.stop()
+            cables = nil
+            for peer in Array(peers.values) { close(peer) }
         }
     }
 
-    func invalidateWiFiPairing() {
-        for peer in Array(peers.values) where !peer.usb { close(peer) }
-        // USB can immediately issue a fresh key to a still connected device.
-        if let usb = active, usb.usb { close(usb) }
+    func forgetPairing(_ id: String?) {
+        queue.sync {
+            Settings.shared.forgetH264Devices(id)
+            for peer in Array(peers.values) where id == nil || peer.deviceID == id { close(peer) }
+        }
     }
 
-    func tick(sendHeartbeat: Bool) {
+    private func tick() {
         let now = DispatchTime.now()
         for peer in Array(peers.values) where now.uptimeNanoseconds - peer.lastHeard.uptimeNanoseconds > 5_000_000_000 {
             close(peer)
         }
         maintainUSB()
-        if sendHeartbeat { _ = send(0x4e) }   // N
+        heartbeats += 1
+        if heartbeats.isMultiple(of: 2) {
+            for client in Array(clients.values) { client.send(0x4e) } // N
+        }
     }
 
-    @discardableResult
-    func send(_ type: UInt8, _ body: Data = Data()) -> Int {
-        guard let active else { return 0 }
-        if active.usb { return sendRaw(H264Wire.packet(type, body), to: active) }
-        guard let record = active.channel?.seal(type, body) else { close(active); return 0 }
-        return sendRaw(record, to: active)
+    private func usbPreferred(id: String?, android: Bool) -> Bool {
+        androidLink?.usesUSB ?? Settings.shared.h264USBPreferred(for: id, android: android)
     }
 
-    private func sendMode() { send(0x4d, Data([usbPreferred ? 0 : 1])) }
+    private func sendMode(to client: Client) {
+        let preferred = usbPreferred(id: client.deviceID, android: client.isAndroid)
+        client.send(0x4d, Data([preferred ? 0 : 1]))
+    }
+
+    private func setUSBPreferred(_ preferred: Bool, for client: Client) {
+        guard client.connected else { return }
+        if androidLink == nil {
+            Settings.shared.storeH264USBPreferred(preferred, for: client.deviceID, android: client.isAndroid)
+        }
+        let preferred = usbPreferred(id: client.deviceID, android: client.isAndroid)
+        sendMode(to: client)
+        onModeChanged?(client, preferred)
+        delayedUSBStops.removeValue(forKey: client.deviceID)?.cancel()
+        if preferred {
+            maintainUSB()
+        } else if client.link == .usb {
+            // Deliver the updated mode before disconnecting this tablet's cable.
+            let work = DispatchWorkItem { [weak self, weak client] in
+                guard let self, let client else { return }
+                self.delayedUSBStops.removeValue(forKey: client.deviceID)
+                if client.connected, !self.usbPreferred(id: client.deviceID, android: client.isAndroid) {
+                    client.disconnect()
+                }
+            }
+            delayedUSBStops[client.deviceID] = work
+            queue.asyncAfter(deadline: .now() + .milliseconds(120), execute: work)
+        }
+    }
 
     private func maintainUSB() {
-        guard usbPreferred, !stopped else { return }
-        if case .wifi = androidLink { return }
-        guard !peers.values.contains(where: { $0.usb }) else { return }
-        if case let .usb(port) = androidLink {
-            connectUSB(on: port)
+        guard !stopped else { return }
+        switch androidLink {
+        case .wifi:
             return
-        }
-        if androidMode {
-            if androidCable == nil { androidCable = AndroidCable(callbackQueue: queue) }
-            androidCable?.refresh { [weak self] port in
-                guard let self, self.usbPreferred, !self.stopped,
-                      !self.peers.values.contains(where: { $0.usb }) else { return }
-                self.connectUSB(on: port)
+        case let .usb(port):
+            connectUSB(.init(id: "android:benchmark", port: port, android: true))
+        case nil:
+            if cables == nil { cables = H264USBCables(queue: queue, iPadUDID: device) }
+            cables?.refresh { [weak self] endpoints in
+                guard let self, !self.stopped else { return }
+                for endpoint in endpoints { self.connectUSB(endpoint) }
             }
-            return
         }
-        if proxy?.isRunning != true {
-            guard let path = findExecutable("iproxy") else { return }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: path)
-            process.arguments = ["-s", "127.0.0.1"] + (device.map { ["-u", $0] } ?? []) +
-                ["\(H264Wire.usbPort):\(H264Wire.usbPort)"]
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            do { try process.run(); proxy = process } catch { onError?("USB tunnel: \(error.localizedDescription)"); return }
-        }
-        connectUSB(on: H264Wire.usbPort)
     }
 
-    private func stopAndroidCable() {
-        androidCable?.stop()
-        androidCable = nil
-    }
-
-    private func connectUSB(on port: UInt16) {
+    private func connectUSB(_ endpoint: H264USBCables.Endpoint) {
+        guard !peers.values.contains(where: { $0.cable?.id == endpoint.id }),
+              usbPreferred(id: Settings.shared.h264Device(forCable: endpoint.id), android: endpoint.android)
+        else { return }
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let parameters = NWParameters(tls: nil, tcp: tcp)
-        let link = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!, using: parameters)
-        add(link, usb: true)
+        let link = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: endpoint.port)!, using: parameters)
+        add(link, cable: endpoint)
     }
 
-    private func add(_ link: NWConnection, usb: Bool) {
-        guard !stopped, peers.count < 10, usb || active?.usb != true else { link.cancel(); return }
-        let peer = Peer(link: link, usb: usb)
+    private func add(_ link: NWConnection, cable: H264USBCables.Endpoint?) {
+        guard !stopped, peers.count < 10 else { link.cancel(); return }
+        let peer = Peer(connection: link, cable: cable)
         peers[ObjectIdentifier(link)] = peer
         link.stateUpdateHandler = { [weak self, weak peer] status in
             guard let self, let peer, self.owns(peer) else { return }
@@ -212,10 +284,10 @@ final class H264Transport {
         link.start(queue: queue)
     }
 
-    private func owns(_ peer: Peer) -> Bool { peers[ObjectIdentifier(peer.link)] === peer }
+    private func owns(_ peer: Peer) -> Bool { peers[ObjectIdentifier(peer.connection)] === peer }
 
     private func receive(_ peer: Peer) {
-        peer.link.receive(minimumIncompleteLength: 1, maximumLength: peer.remoteControls ? 8192 : 1024) {
+        peer.connection.receive(minimumIncompleteLength: 1, maximumLength: peer.remoteControls ? 8192 : 1024) {
             [weak self, weak peer] data, _, done, error in
             guard let self, let peer, self.owns(peer) else { return }
             if let data { peer.bytes.append(data) }
@@ -235,90 +307,97 @@ final class H264Transport {
     }
 
     private func handle(_ type: UInt8, _ body: Data, peer: Peer) {
-        guard peer.ready else { handshake(type, body, peer: peer); return }
-        guard active === peer else { close(peer); return }
-        let decoded: (UInt8, Data)?
-        if peer.usb { decoded = (type, body) }
-        else { decoded = type == 0x45 ? peer.channel?.open(body) : nil }
+        guard let id = peer.deviceID, let client = clients[id], client.peer === peer else {
+            handshake(type, body, peer: peer)
+            return
+        }
+        let decoded: (UInt8, Data)? = peer.cable != nil ? (type, body) : type == 0x45 ? peer.channel?.open(body) : nil
         guard let (kind, data) = decoded else { close(peer); return }
         peer.lastHeard = .now()
         if kind == RemoteControlRecord.capabilities, data == Data([RemoteControlRecord.version]) {
             peer.remoteControls = true
         }
         if kind == 0x4d, data.count == 1, let mode = data.first, mode <= 1 {
-            let preferred = mode == 0
-            if (androidMode || androidLink != nil) && usbPreferred == preferred { sendMode() }
-            else { setUSBPreferred(preferred) }
-            onModeRequest?(preferred)
+            setUSBPreferred(mode == 0, for: client)
         } else {
-            onControl?(kind, data)
+            client.deliver(kind, data)
         }
     }
 
     private func handshake(_ type: UInt8, _ body: Data, peer: Peer) {
-        if peer.usb {
-            guard type == 0x49, usbPreferred, let parts = H264Wire.fields(body, count: 2),
+        if let cable = peer.cable {
+            guard type == 0x49, let parts = H264Wire.fields(body, count: 2),
                   parts[0] == "2", H264Wire.isHex(parts[1], size: 32) else { close(peer); return }
             let id = parts[1]
-            peer.deviceID = id
+            Settings.shared.storeH264Device(id, forCable: cable.id)
+            guard usbPreferred(id: id, android: cable.android),
+                  clients[id]?.link != .usb else { close(peer); return }
             let key = Settings.shared.h264Key(for: id) ?? PairingCrypto.randomHex(bytes: 32)
-            let android = androidMode || androidLink != nil
-            Settings.shared.storeH264Key(key, for: id, android: android)
+            Settings.shared.storeH264Key(key, for: id, android: cable.android)
             var address = localIPAddress() ?? "-"
-            if android, address != "-", wifiPort != H264Wire.wifiPort { address += ":\(wifiPort)" }
-            _ = sendRaw(H264Wire.packet(0x4a, Data("\(key) \(address)".utf8)), to: peer)
-            activate(peer)
+            if cable.android, address != "-", wifiPort != H264Wire.wifiPort { address += ":\(wifiPort)" }
+            sendRaw(H264Wire.packet(0x4a, Data("\(key) \(address)".utf8)), to: peer)
+            activate(peer, id: id, android: cable.android)
             return
         }
 
         if type == 0x51 && peer.expectedProof == nil,
            let parts = H264Wire.fields(body, count: 3), parts[0] == "2",
            H264Wire.isHex(parts[1], size: 32), H264Wire.isHex(parts[2], size: 32),
-           androidLink != nil || Settings.shared.h264DeviceIsAndroid(parts[1]) == androidMode,
            let stored = Settings.shared.h264Key(for: parts[1]), let key = PairingCrypto.data(fromHex: stored) {
-            peer.deviceID = parts[1]
             let clientNonce = parts[2]
             let serverNonce = PairingCrypto.randomHex(bytes: 16)
             let proof = PairingCrypto.proof(key: key, tag: "ips-h264/2/server", clientNonce: clientNonce, serverNonce: serverNonce)
+            peer.deviceID = parts[1]
             peer.expectedProof = PairingCrypto.proof(key: key, tag: "ips-h264/2/client", clientNonce: clientNonce, serverNonce: serverNonce)
             peer.channel = H264Channel(key: key, clientNonce: clientNonce, serverNonce: serverNonce)
-            _ = sendRaw(H264Wire.packet(0x50, Data("\(serverNonce) \(proof)".utf8)), to: peer)
+            sendRaw(H264Wire.packet(0x50, Data("\(serverNonce) \(proof)".utf8)), to: peer)
             return
         }
 
-        guard type == 0x42, let expected = peer.expectedProof,
+        guard type == 0x42, let id = peer.deviceID, let expected = peer.expectedProof,
               let proof = String(data: body, encoding: .ascii), PairingCrypto.equal(expected, proof) else {
             close(peer)
             return
         }
-        activate(peer)
+        activate(peer, id: id, android: androidLink != nil || Settings.shared.h264DeviceIsAndroid(id))
     }
 
-    private func activate(_ peer: Peer) {
-        if let current = active {
-            guard peer.usb && !current.usb else { close(peer); return }
-            close(current)
+    private func activate(_ peer: Peer, id: String, android: Bool) {
+        if let current = clients[id] {
+            guard peer.cable != nil && current.link == .wifi else { close(peer); return }
+            current.disconnect()
         }
-        peer.ready = true
+        peer.deviceID = id
         peer.lastHeard = .now()
-        active = peer
-        sendMode()
-        Log.info("H.264 connected over \(peer.usb ? "USB" : "Wi-Fi")")
-        onLink?(peer.usb ? .usb : .wifi)
+        let client = Client(id: id, android: android, peer: peer, transport: self)
+        clients[id] = client
+        sendMode(to: client)
+        Log.info("\(android ? "Android" : "iPad") \(id.suffix(4)) connected over \(client.link.rawValue)")
+        onConnect?(client)
     }
 
     private func close(_ peer: Peer) {
         guard owns(peer) else { return }
-        peers.removeValue(forKey: ObjectIdentifier(peer.link))
-        peer.link.cancel()
-        if active === peer {
-            active = nil
-            onLink?(nil)
-        }
+        peers.removeValue(forKey: ObjectIdentifier(peer.connection))
+        peer.connection.cancel()
+        guard let id = peer.deviceID, let client = clients[id], client.peer === peer else { return }
+        clients.removeValue(forKey: id)
+        delayedUSBStops.removeValue(forKey: id)?.cancel()
+        client.receive = nil
+        client.discardBufferedRecords()
+        onDisconnect?(client)
     }
 
+    private func send(_ kind: UInt8, _ body: Data, to peer: Peer) -> Int {
+        if peer.cable != nil { return sendRaw(H264Wire.packet(kind, body), to: peer) }
+        guard let record = peer.channel?.seal(kind, body) else { close(peer); return 0 }
+        return sendRaw(record, to: peer)
+    }
+
+    @discardableResult
     private func sendRaw(_ packet: Data, to peer: Peer) -> Int {
-        peer.link.send(content: packet, completion: .contentProcessed { [weak self, weak peer] error in
+        peer.connection.send(content: packet, completion: .contentProcessed { [weak self, weak peer] error in
             if let peer, error != nil { self?.close(peer) }
         })
         return packet.count
