@@ -26,6 +26,10 @@ final class RemoteInputView extends View {
     }
 
     private enum Touch { IDLE, TAP, DRAG, MULTI, SCROLL, PINCH, IGNORE }
+    private static final long FINGER_JOIN_MILLIS = 85;
+    private static final float SCROLL_PER_PERCENT = .0065f;
+    private static final int NO_ACTION = -1;
+    private static final int RIGHT_CLICK = 5;
 
     private final Sender sender;
     private final VideoViewport viewport;
@@ -37,12 +41,19 @@ final class RemoteInputView extends View {
     private boolean phasedScroll;
     private boolean pointerModifiers;
     private boolean acceleration;
-    private float sensitivity = .4f;
+    private float sensitivity = 40 * SCROLL_PER_PERCENT;
     private int latchedModifiers;
     private long inputGeneration;
     private long multiSince, lastScrollAt;
+    private boolean multiFinished;
+    private boolean fingersMoved;
+    private int pendingAction = NO_ACTION;
+    private PointF pendingPoint;
     private float startX, startY, lastX, lastY, scrollX, scrollY;
     private float startSpread, lastSpread, pinchRemainder;
+    private float scrollAnchorX, scrollAnchorY;
+    private final float[] firstX = new float[4];
+    private final float[] firstY = new float[4];
     private final Runnable hold = () -> {
         if (ready && touch == Touch.TAP) {
             rightClick(startX, startY);
@@ -63,14 +74,16 @@ final class RemoteInputView extends View {
 
     void setInputReady(boolean ready) {
         if (this.ready == ready) return;
-        this.ready = ready;
         if (!ready) {
-            removeCallbacks(hold);
+            finishGesture(true);
+            multiFinished = true;
+            pendingAction = NO_ACTION;
+            pendingPoint = null;
             inputGeneration++;
-            touch = Touch.IDLE;
             latchedModifiers = 0;
             hideKeyboard();
         }
+        this.ready = ready;
     }
 
     void setCapabilities(boolean phasedScroll, boolean pointerModifiers) {
@@ -79,7 +92,7 @@ final class RemoteInputView extends View {
     }
 
     void setScrollOptions(int percent, boolean acceleration) {
-        sensitivity = Math.max(5, Math.min(100, percent)) / 100f;
+        sensitivity = Math.max(5, Math.min(100, percent)) * SCROLL_PER_PERCENT;
         this.acceleration = acceleration;
     }
 
@@ -109,6 +122,13 @@ final class RemoteInputView extends View {
                 finishGesture(true);
                 startX = lastX = x;
                 startY = lastY = y;
+                multiFinished = false;
+                pendingAction = NO_ACTION;
+                pendingPoint = null;
+                if (!viewport.containsPicture(x, y)) {
+                    touch = Touch.IGNORE;
+                    break;
+                }
                 touch = Touch.TAP;
                 if ((event.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
                     rightClick(x, y);
@@ -116,8 +136,13 @@ final class RemoteInputView extends View {
                 } else postDelayed(hold, ViewConfiguration.getLongPressTimeout());
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
+                boolean cancelMulti = multiFinished || touch == Touch.SCROLL || touch == Touch.PINCH
+                    || event.getPointerCount() > firstX.length;
                 finishGesture(true);
-                if (event.getPointerCount() > 4) {
+                if (cancelMulti) {
+                    multiFinished = true;
+                    pendingAction = NO_ACTION;
+                    pendingPoint = null;
                     touch = Touch.IGNORE;
                     break;
                 }
@@ -127,10 +152,16 @@ final class RemoteInputView extends View {
                 startSpread = lastSpread = spread(event, center);
                 multiSince = event.getEventTime();
                 scrollX = scrollY = pinchRemainder = 0;
+                fingersMoved = false;
+                for (int i = 0; i < event.getPointerCount(); i++) {
+                    firstX[i] = event.getX(i);
+                    firstY[i] = event.getY(i);
+                }
                 touch = Touch.MULTI;
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (touch == Touch.MULTI || touch == Touch.SCROLL || touch == Touch.PINCH) {
+                    if (touch == Touch.MULTI) trackFingerTravel(event);
                     if (event.getPointerCount() == 2) moveTwoFingers(event);
                 } else {
                     if (touch == Touch.TAP && pastSlop(x, y)) {
@@ -144,7 +175,12 @@ final class RemoteInputView extends View {
                 }
                 break;
             case MotionEvent.ACTION_POINTER_UP:
-                if (touch == Touch.MULTI) recognize(event);
+                if (!multiFinished && touch == Touch.MULTI) {
+                    trackFingerTravel(event);
+                    pendingPoint = centroid(event);
+                    pendingAction = recognize(event, pendingPoint);
+                }
+                multiFinished = true;
                 finishGesture(false);
                 touch = Touch.IGNORE;
                 break;
@@ -154,13 +190,23 @@ final class RemoteInputView extends View {
                     pointer(2, x, y, 0);
                     callbacks.tapped(viewport.sourcePoint(x, y));
                     performClick();
+                } else if (pendingAction == RIGHT_CLICK) {
+                    rightClick(pendingPoint.x, pendingPoint.y);
+                } else if (pendingAction != NO_ACTION) {
+                    callbacks.systemGesture();
+                    sender.send('g', point(ByteBuffer.allocate(5).put((byte) pendingAction),
+                        pendingPoint.x, pendingPoint.y).array());
                 }
+                pendingAction = NO_ACTION;
+                pendingPoint = null;
                 lastX = x;
                 lastY = y;
                 finishGesture(false);
                 break;
             case MotionEvent.ACTION_CANCEL:
                 finishGesture(true);
+                pendingAction = NO_ACTION;
+                pendingPoint = null;
                 break;
             default:
                 break;
@@ -174,7 +220,8 @@ final class RemoteInputView extends View {
     }
 
     @Override public boolean onGenericMotionEvent(MotionEvent event) {
-        if (!ready || event.getActionMasked() != MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(event);
+        if (!ready || event.getActionMasked() != MotionEvent.ACTION_SCROLL
+                || !viewport.containsPicture(event.getX(), event.getY())) return super.onGenericMotionEvent(event);
         scroll(Math.round(event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 24),
                Math.round(event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 24), event.getX(), event.getY(), 0);
         return true;
@@ -189,13 +236,16 @@ final class RemoteInputView extends View {
         float distance = spread(event, center);
         long time = event.getEventTime();
         if (touch == Touch.MULTI) {
-            if (time - multiSince < 65) return;
+            if (time - multiSince < FINGER_JOIN_MILLIS || !viewport.containsPicture(center.x, center.y)) return;
             float separation = Math.abs(distance - startSpread);
             double travel = Math.hypot(center.x - startX, center.y - startY);
-            if (separation >= 7 * density && separation >= travel * .4 && startSpread >= 8 * density) {
+            if (separation >= 9 * density && separation >= travel * .4 && startSpread >= 10 * density) {
                 touch = Touch.PINCH;
-            } else if (pastSlop(center.x, center.y)) {
+                sendPinch(distance, center);
+            } else if (travel >= 8 * density) {
                 touch = Touch.SCROLL;
+                scrollAnchorX = center.x;
+                scrollAnchorY = center.y;
                 if (phasedScroll) scroll(0, 0, center.x, center.y, 1);
             } else {
                 return;
@@ -214,14 +264,11 @@ final class RemoteInputView extends View {
             int vertical = (int) scrollY;
             scrollX -= horizontal;
             scrollY -= vertical;
-            if (horizontal != 0 || vertical != 0) scroll(horizontal, vertical, center.x, center.y, phasedScroll ? 2 : 0);
-        } else if (lastSpread > 0) {
-            pinchRemainder += (distance / lastSpread - 1) * 120;
-            int amount = Math.max(-120, Math.min(120, (int) pinchRemainder));
-            if (amount != 0) {
-                pinchRemainder -= amount;
-                sender.send('Z', point(ByteBuffer.allocate(6).putShort((short) amount), center.x, center.y).array());
+            if (horizontal != 0 || vertical != 0) {
+                scroll(horizontal, vertical, scrollAnchorX, scrollAnchorY, phasedScroll ? 2 : 0);
             }
+        } else {
+            sendPinch(distance, center);
         }
         lastX = center.x;
         lastY = center.y;
@@ -229,27 +276,40 @@ final class RemoteInputView extends View {
         lastScrollAt = time;
     }
 
-    private void recognize(MotionEvent event) {
-        PointF center = centroid(event);
+    private void sendPinch(float distance, PointF center) {
+        if (lastSpread > 0) {
+            pinchRemainder += (distance / lastSpread - 1) * 120;
+            int amount = Math.max(-120, Math.min(120, (int) pinchRemainder));
+            if (amount != 0) {
+                pinchRemainder -= amount;
+                sender.send('Z', point(ByteBuffer.allocate(6).putShort((short) amount), center.x, center.y).array());
+            }
+        }
+    }
+
+    private void trackFingerTravel(MotionEvent event) {
+        for (int i = 0; i < event.getPointerCount(); i++) {
+            if (Math.hypot(event.getX(i) - firstX[i], event.getY(i) - firstY[i]) > 11 * density) {
+                fingersMoved = true;
+                return;
+            }
+        }
+    }
+
+    private int recognize(MotionEvent event, PointF center) {
         float distance = spread(event, center);
         float dx = center.x - startX, dy = center.y - startY;
         int count = event.getPointerCount();
-        if (count == 2 && !pastSlop(center.x, center.y) && Math.abs(distance - startSpread) < slop
-                && event.getEventTime() - multiSince < 350) {
-            rightClick(center.x, center.y);
-            return;
+        if (count == 2 && !fingersMoved && event.getEventTime() - multiSince < 350
+                && viewport.containsPicture(center.x, center.y)) {
+            return RIGHT_CLICK;
         }
-        int action = -1;
         if (count == 3) {
-            if (Math.abs(dx) > 46 * density && Math.abs(dx) > Math.abs(dy) * 1.3f) action = dx < 0 ? 2 : 3;
-            else if (Math.abs(dy) > 46 * density && Math.abs(dy) > Math.abs(dx) * 1.3f) action = dy < 0 ? 0 : 1;
-        } else if (count == 4 && distance > startSpread + 20 * density && distance > startSpread * 1.23f) {
-            action = 4;
+            if (Math.abs(dx) > 55 * density && Math.abs(dx) > Math.abs(dy) * 1.3f) return dx < 0 ? 2 : 3;
+            if (Math.abs(dy) > 55 * density && Math.abs(dy) > Math.abs(dx) * 1.3f) return dy < 0 ? 0 : 1;
         }
-        if (action >= 0) {
-            callbacks.systemGesture();
-            sender.send('g', point(ByteBuffer.allocate(5).put((byte) action), center.x, center.y).array());
-        }
+        if (count == 4 && distance > startSpread + 24 * density && distance > startSpread * 1.23f) return 4;
+        return NO_ACTION;
     }
 
     private static PointF centroid(MotionEvent event) {
@@ -273,7 +333,7 @@ final class RemoteInputView extends View {
     private void finishGesture(boolean cancelled) {
         removeCallbacks(hold);
         if (touch == Touch.DRAG) pointer(2, lastX, lastY, 0);
-        if (touch == Touch.SCROLL && phasedScroll) scroll(0, 0, lastX, lastY, cancelled ? 8 : 4);
+        if (touch == Touch.SCROLL && phasedScroll) scroll(0, 0, scrollAnchorX, scrollAnchorY, cancelled ? 8 : 4);
         touch = Touch.IDLE;
     }
 

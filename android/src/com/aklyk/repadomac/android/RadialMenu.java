@@ -40,7 +40,8 @@ final class RadialMenu extends View {
     private MotionEvent down;
     private Dispatch pendingDispatch;
     private final Runnable timeout = () -> forwardDown();
-    private boolean open, left;
+    private boolean open, left, ownsSequence;
+    private boolean offersDisplaySwitch;
     private boolean displayBridge;
     private float cy;
     private int selected = -1, displaySelected = -1;
@@ -57,6 +58,7 @@ final class RadialMenu extends View {
         int type = event.getActionMasked();
         if (type == MotionEvent.ACTION_DOWN) {
             cancel();
+            ownsSequence = false;
             float edge = 18 * density;
             if (event.getX() > edge && event.getX() < getWidth() - edge) return dispatch.event(event);
             down = MotionEvent.obtain(event);
@@ -71,6 +73,7 @@ final class RadialMenu extends View {
                 float vertical = Math.abs(event.getY() - down.getY());
                 if (inward >= 12 * density && inward >= vertical * .66f) {
                     show(fromLeft, down.getY(), lowerEdge);
+                    ownsSequence = true;
                     clearDown();
                     highlight(event.getX(), event.getY());
                     return true;
@@ -84,7 +87,11 @@ final class RadialMenu extends View {
             forwardDown();
             return dispatch.event(event);
         }
-        if (!open) return dispatch.event(event);
+        if (!open) {
+            if (!ownsSequence) return dispatch.event(event);
+            if (type == MotionEvent.ACTION_UP || type == MotionEvent.ACTION_CANCEL) ownsSequence = false;
+            return true;
+        }
         if (type == MotionEvent.ACTION_CANCEL || type == MotionEvent.ACTION_POINTER_DOWN) {
             cancel();
         } else if (type == MotionEvent.ACTION_MOVE || type == MotionEvent.ACTION_UP) {
@@ -93,7 +100,8 @@ final class RadialMenu extends View {
                 Action action = selected < 0 || displayBridge ? null : actions.get(selected);
                 int id = displaySelected < 0 ? 0 : choices.get(displaySelected).id;
                 cancel();
-                if (action != null) delegate.choose(action, id);
+                ownsSequence = false;
+                if (action != null && isEnabled(action)) delegate.choose(action, id);
             }
         }
         return true;
@@ -134,23 +142,26 @@ final class RadialMenu extends View {
         cy = lowerEdge < 2 * margin ? lowerEdge / 2f : Math.max(margin, Math.min(lowerEdge - margin, y));
         actions.clear();
         choices = Collections.emptyList();
-        if (delegate.ready()) {
-            actions.add(Action.KEYBOARD);
-            actions.add(Action.EXTRA_KEYS);
-            List<TabletFeatures.Display> displays = delegate.displays();
-            if (displays.size() > 1) {
-                actions.add(Action.DISPLAYS);
-                int physical = 0;
-                for (TabletFeatures.Display display : displays) if (!display.extended) physical++;
-                if (physical > 1 || displays.size() > 2) choices = displays;
-            }
-            actions.add(Action.ZOOM);
+        List<TabletFeatures.Display> displays = delegate.displays();
+        if (!displays.isEmpty()) offersDisplaySwitch = displays.size() > 1;
+        actions.add(Action.KEYBOARD);
+        actions.add(Action.EXTRA_KEYS);
+        if (offersDisplaySwitch) {
+            actions.add(Action.DISPLAYS);
+            int physical = 0;
+            for (TabletFeatures.Display display : displays) if (!display.extended) physical++;
+            if (delegate.ready() && (physical > 1 || displays.size() > 2)) choices = displays;
         }
+        actions.add(Action.ZOOM);
         actions.add(Action.SETTINGS);
         actions.add(Action.CONNECTION);
         open = true;
         setVisibility(VISIBLE);
         delegate.opened();
+    }
+
+    private boolean isEnabled(Action action) {
+        return delegate.ready() || action == Action.SETTINGS || action == Action.CONNECTION;
     }
 
     private void highlight(float x, float y) {
@@ -159,22 +170,26 @@ final class RadialMenu extends View {
         float distance = (float) Math.hypot(dx, dy);
         float angle = (float) Math.toDegrees(Math.atan2(dy, dx));
         int displayAction = actions.indexOf(Action.DISPLAYS);
-        int target = dx >= 20 && distance >= INNER && distance <= OUTER && angle >= -90 && angle < 90
+        int target = dx >= 20 && distance >= INNER && angle >= -90 && angle < 90
             ? Math.min(actions.size() - 1, (int) ((angle + 90) * actions.size() / 180)) : -1;
         int submenu = -1;
         displayBridge = false;
         if (!choices.isEmpty() && (target == displayAction || selected == displayAction)) {
+            boolean visibleDisplaySector = target == displayAction && distance <= OUTER;
             if (distance >= DISPLAY_INNER && distance <= DISPLAY_OUTER && angle >= DISPLAY_START && angle < DISPLAY_END) {
                 submenu = Math.min(choices.size() - 1,
                     (int) ((angle - DISPLAY_START) * choices.size() / (DISPLAY_END - DISPLAY_START)));
                 target = displayAction;
-            } else if (target != displayAction && distance >= OUTER - 24 && distance < DISPLAY_INNER
+            } else if (!visibleDisplaySector && distance >= OUTER - 24 && distance < DISPLAY_INNER
                     && angle >= DISPLAY_START - 8 && angle < DISPLAY_END + 8) {
                 // Keep the arc visible while the finger crosses the space between the two rings.
                 displayBridge = true;
                 target = displayAction;
+            } else if (!visibleDisplaySector && target == displayAction) {
+                target = -1;
             }
         }
+        if (target >= 0 && !isEnabled(actions.get(target))) target = -1;
         if (target != selected || submenu != displaySelected) {
             selected = target;
             displaySelected = submenu;
@@ -196,7 +211,8 @@ final class RadialMenu extends View {
             float y = (float) Math.sin(radians) * 112;
             Action action = actions.get(i);
             if (action == Action.DISPLAYS) {
-                label(canvas, displayTitle(), x, y, 13);
+                icon(canvas, action, x, y - 7);
+                label(canvas, displayTitle(), x, y + 13, 11, isEnabled(action) ? Color.WHITE : 0xff898b92);
             } else {
                 icon(canvas, action, x, y);
             }
@@ -210,9 +226,12 @@ final class RadialMenu extends View {
                 TabletFeatures.Display choice = choices.get(i);
                 String caption = choice.name.length() > 16 ? choice.name.substring(0, 15) + "…" : choice.name;
                 label(canvas, (choice.extended ? "" : (i + 1) + "  ") + caption,
-                    side((float) Math.cos(radians) * 223), (float) Math.sin(radians) * 223, 11);
+                    side((float) Math.cos(radians) * 223), (float) Math.sin(radians) * 223, 11, Color.WHITE);
             }
         }
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0xe6191919);
+        canvas.drawCircle(0, 0, 23, paint);
         canvas.restore();
     }
 
@@ -241,18 +260,19 @@ final class RadialMenu extends View {
         canvas.restore();
     }
 
-    private void label(Canvas canvas, String text, float x, float y, float size) {
+    private void label(Canvas canvas, String text, float x, float y, float size, int color) {
         paint.setStyle(Paint.Style.FILL);
         paint.setTextSize(size);
         paint.setTextAlign(Paint.Align.CENTER);
-        paint.setColor(Color.WHITE);
+        paint.setColor(color);
         canvas.drawText(text, x, y - (paint.ascent() + paint.descent()) / 2, paint);
     }
 
     private void icon(Canvas canvas, Action action, float x, float y) {
         canvas.save();
         canvas.translate(x, y);
-        paint.setColor(Color.WHITE);
+        int color = isEnabled(action) ? Color.WHITE : 0xff898b92;
+        paint.setColor(color);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(1.8f);
         paint.setStrokeCap(Paint.Cap.ROUND);
@@ -266,6 +286,11 @@ final class RadialMenu extends View {
                 canvas.drawRoundRect(-12, -6, -2, 6, 1, 1, paint);
                 canvas.drawRoundRect(2, -6, 12, 6, 1, 1, paint);
                 break;
+            case DISPLAYS:
+                canvas.drawRoundRect(-12, -9, 12, 6, 2, 2, paint);
+                canvas.drawLine(0, 6, 0, 10, paint);
+                canvas.drawLine(-5, 10, 5, 10, paint);
+                break;
             case ZOOM:
                 canvas.drawCircle(-2, -2, 7.5f, paint);
                 canvas.drawLine(4, 4, 10, 10, paint);
@@ -273,7 +298,7 @@ final class RadialMenu extends View {
                 if (!delegate.zoomed()) canvas.drawLine(-2, -6, -2, 2, paint);
                 break;
             case SETTINGS:
-                label(canvas, "⚙", 0, 0, 25);
+                label(canvas, "⚙", 0, 0, 25, color);
                 break;
             case CONNECTION:
                 if (delegate.disconnected()) {

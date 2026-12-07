@@ -184,6 +184,10 @@ final class VideoViewport extends FrameLayout {
         return visible;
     }
 
+    boolean containsPicture(float x, float y) {
+        return streamVisible && viewport.contains(x, y);
+    }
+
     PointF sourcePoint(float x, float y) {
         float u = bound((x - viewport.left) / Math.max(1, viewport.width() - 1));
         float v = bound((y - viewport.top) / Math.max(1, viewport.height() - 1));

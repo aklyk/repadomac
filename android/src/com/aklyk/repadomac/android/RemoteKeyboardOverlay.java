@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.graphics.PointF;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -16,7 +17,9 @@ import java.nio.ByteBuffer;
 
 final class RemoteKeyboardOverlay {
     private static final String LINKED = "extraKeysWithKeyboard";
-    private static final String[] LABELS = {"Cmd", "Option", "Ctrl", "Shift", "Esc", "Tab", "←", "↑", "↓", "→"};
+    private static final String[] LABELS = {"⌘", "⌥", "⌃", "⇧", "Esc", "Tab", "←", "↑", "↓", "→"};
+    private static final String[] NAMES = {"Command", "Option", "Control", "Shift", "Escape", "Tab",
+        "Left arrow", "Up arrow", "Down arrow", "Right arrow"};
     private static final int[] ACTIONS = {1, 2, 4, 8, 53, 48, 123, 126, 125, 124};
     private final FrameLayout content;
     private final VideoViewport viewport;
@@ -51,16 +54,17 @@ final class RemoteKeyboardOverlay {
         keyHeight = (int) (44 * density);
         margin = (int) (7 * density);
         panel = new LinearLayout(activity);
-        panel.setBackgroundColor(0xe3222630);
+        panel.setBackground(keyBackground(0xf221242b));
         for (int i = 0; i < LABELS.length; i++) {
             int action = ACTIONS[i];
             boolean modifier = i < modifierButtons.length;
             TextView key = new TextView(activity);
             key.setText(LABELS[i]);
+            key.setContentDescription(NAMES[i]);
             key.setTextColor(Color.WHITE);
             key.setGravity(Gravity.CENTER);
             key.setPadding(margin, 0, margin, 0);
-            key.setMinWidth((int) (38 * density));
+            key.setMinWidth((int) (44 * density));
             if (modifier) modifierButtons[i] = key;
             key.setOnClickListener(v -> {
                 if (modifier) setModifiers(modifiers ^ action);
@@ -92,7 +96,7 @@ final class RemoteKeyboardOverlay {
             field = fallback();
             layout();
         }
-        requestFocus(true, false);
+        requestFocus(!keyboardRequested, false);
     }
 
     void typed() {
@@ -180,8 +184,17 @@ final class RemoteKeyboardOverlay {
         modifiers = flags;
         input.setLatchedModifiers(flags);
         for (int i = 0; i < modifierButtons.length; i++) {
-            modifierButtons[i].setBackgroundColor((flags & ACTIONS[i]) != 0 ? 0xff357d99 : Color.TRANSPARENT);
+            boolean selected = (flags & ACTIONS[i]) != 0;
+            modifierButtons[i].setSelected(selected);
+            modifierButtons[i].setBackground(selected ? keyBackground(0xff234575) : null);
         }
+    }
+
+    private GradientDrawable keyBackground(int color) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(color);
+        background.setCornerRadius(margin);
+        return background;
     }
 
     private void setPanelVisible(boolean show) {

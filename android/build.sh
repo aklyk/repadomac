@@ -19,13 +19,17 @@ fi
 mkdir -p "$output"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-mkdir "$stage/classes" "$stage/dex"
+mkdir -p "$stage/classes" "$stage/dex" "$stage/res/drawable-nodpi" "$stage/generated"
+cp "$root/assets/repadomac/Icon-72@2x.png" "$stage/res/drawable-nodpi/repadomac.png"
+"$tools/aapt2" compile --dir "$stage/res" -o "$stage/resources.zip"
+"$tools/aapt2" link -I "$platform" --manifest "$root/android/AndroidManifest.xml" \
+    --java "$stage/generated" -o "$stage/unsigned.apk" "$stage/resources.zip"
 
 "$javac_bin" -source 8 -target 8 -classpath "$platform" -d "$stage/classes" \
+    "$stage/generated/com/aklyk/repadomac/android/R.java" \
     "$root"/android/src/com/aklyk/repadomac/android/*.java
 jar cf "$stage/classes.jar" -C "$stage/classes" .
 "$tools/d8" --min-api 26 --lib "$platform" --output "$stage/dex" "$stage/classes.jar"
-"$tools/aapt2" link -I "$platform" --manifest "$root/android/AndroidManifest.xml" -o "$stage/unsigned.apk"
 zip -qj "$stage/unsigned.apk" "$stage/dex/classes.dex"
 "$tools/zipalign" -f 4 "$stage/unsigned.apk" "$stage/aligned.apk"
 

@@ -25,10 +25,11 @@ requires Android 8 or later and uses the tablet's hardware H.264 decoder.
    The first USB connection pairs the tablet for Wi-Fi.
 
 Leave both devices on the same reachable network for automatic fallback to
-encrypted Wi-Fi. Connect the cable again to return to USB. Use **Wi-Fi only**
-in **Connection** on either device to stay on Wi-Fi with the cable attached.
-If the Mac's address changes and automatic discovery is unavailable, you can
-enter it under **Connection → Mac address** on the tablet.
+encrypted Wi-Fi. Connect the cable again to return to USB. On the tablet,
+open **Settings** from either edge menu to switch between **USB first** and
+**Wi-Fi only**. The line under the selector shows the active link and video
+resolution. **Reconnect** retries the existing connection. Use **Mac
+address** if the paired Mac cannot be found automatically.
 
 | Connection | Maximum video size | Bitrate setting |
 | --- | ---: | ---: |
@@ -70,7 +71,7 @@ or using a gesture for Mission Control, Launchpad, Spaces or Show Desktop.
 **Settings → Scrolling** adjusts sensitivity and scroll acceleration.
 Tap a supported text field to show the Android keyboard, or open
 **Keyboard** in the radial menu. The video pans if the keyboard or the
-extra keys cover the field. Turn off **Show extra keys with keyboard** to
+extra keys cover the field. Turn off **Extra keys with keyboard** to
 control the extra keys independently through the radial menu.
 
 **Stream system audio** starts off and can be changed on either device
@@ -83,15 +84,16 @@ the tablet's battery, external-power indicator and optional percentage.
 
 Use `swift tools/benchmark-pattern.swift 'Name of virtual display'` for a
 repeatable moving image. View decoder FPS and received bitrate with
-`adb -d logcat -s RePadoMacBench:I`. The app's FPS counter measures codec
-render callbacks. Use SurfaceFlinger presentation timestamps to measure
+`adb -d logcat -s RePadoMacBench:I`. The settings panel shows FPS while
+the video is moving. Use SurfaceFlinger presentation timestamps to measure
 the actual panel rate.
 
-On the Mi Pad running Android 9, a 12-second animation at a 60 FPS target
-produced the following rates on the panel. The Wi-Fi run used a 16 Mbps
-setting on a 2.4 GHz network.
+On a Mi Pad running Android 9, the panel displayed the following rates
+during 12-second animation runs with audio off and a 60 FPS target.
+The Wi-Fi run used the 16 Mbps setting on a 2.4 GHz network.
 
-| Connection | Audio off | PCM audio on |
+| Connection | Video size | Panel FPS |
 | --- | ---: | ---: |
-| USB, 2048×1536 | 51.3 FPS | 46.9 FPS |
-| Wi-Fi, 1600×1200 | 31.4 FPS | 31.3 FPS |
+| USB, version 0.5 | 2048×1536 | 50.5 |
+| USB, version 0.6 | 2048×1536 | 55.3 |
+| Wi-Fi, version 0.6 | 1600×1200 | 35.8 |

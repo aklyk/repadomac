@@ -44,6 +44,10 @@ final class RegionSelector extends View {
         float y = Math.max(bounds.top, Math.min(bounds.bottom, event.getY()));
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                if (!bounds.contains(event.getX(), event.getY())) {
+                    finish(null);
+                    return true;
+                }
                 startX = x;
                 startY = y;
                 return true;

@@ -53,6 +53,7 @@ final class StreamViewer implements Closeable {
     private final String deviceId;
     private final SharedPreferences preferences;
     private final Listener listener;
+    private final long displayPeriodNs;
     private final Thread worker = new Thread(this::receive, "repadomac-stream");
     private final Thread usbListener = new Thread(this::listenForUSB, "repadomac-usb");
     private final ThreadPoolExecutor controlWriter = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
@@ -70,7 +71,8 @@ final class StreamViewer implements Closeable {
     private int wifiCandidate;
     private long nextWifiAttempt;
 
-    StreamViewer(Surface surface, String deviceId, SharedPreferences preferences, MacEndpoint address, Listener listener) {
+    StreamViewer(Surface surface, String deviceId, SharedPreferences preferences, MacEndpoint address,
+                 float refreshRate, Listener listener) {
         this.surface = surface;
         this.deviceId = deviceId;
         this.preferences = preferences;
@@ -78,6 +80,7 @@ final class StreamViewer implements Closeable {
         usbPreferred = preferences.getBoolean(USB_PREFERRED, true);
         requestedMode = preferences.getInt(REQUESTED_MODE, -1);
         this.listener = listener;
+        displayPeriodNs = refreshRate > 0 ? Math.round(1_000_000_000d / refreshRate) : 16_666_667L;
     }
 
     void start() {
@@ -154,7 +157,7 @@ final class StreamViewer implements Closeable {
     private void receive() {
         while (!closed) {
             listener.status(preferences.contains(PAIRING_KEY)
-                ? "Waiting for RePadoMac" : "Connect over USB to pair with your Mac");
+                ? "Waiting for RePadoMac" : "Pair with your Mac");
             Target target = null;
             try {
                 target = nextTarget();
@@ -446,6 +449,7 @@ final class StreamViewer implements Closeable {
         private boolean formatAnnounced;
         private long intervalStartNs = System.nanoTime();
         private long lastPts;
+        private long lastPresentationNs;
         private int pendingDisplayRevision;
         private int lastPresentedRevision;
         private long displayStartPts;
@@ -499,8 +503,21 @@ final class StreamViewer implements Closeable {
                             formatAnnounced = true;
                             listener.format(format.width, format.height, wifi);
                         }
-                        if (picture && due > now && due - now < 150_000_000L) current.releaseOutputBuffer(index, due);
-                        else current.releaseOutputBuffer(index, picture);
+                        if (!picture) {
+                            current.releaseOutputBuffer(index, false);
+                            return;
+                        }
+                        long desired = due > now && due - now < 150_000_000L ? due : now;
+                        long scheduled = Math.max(desired, lastPresentationNs + displayPeriodNs);
+                        // Frames queued for the same display refresh can replace one another.
+                        // Use distinct refresh slots and discard excess pictures before the queue grows.
+                        if (scheduled > Math.max(now + 2 * displayPeriodNs, desired + displayPeriodNs)) {
+                            skipped++;
+                            current.releaseOutputBuffer(index, false);
+                        } else {
+                            lastPresentationNs = scheduled;
+                            current.releaseOutputBuffer(index, scheduled);
+                        }
                     }
 
                     @Override public void onError(MediaCodec current, MediaCodec.CodecException failure) {
@@ -599,8 +616,8 @@ final class StreamViewer implements Closeable {
             Log.i(TAG, String.format(Locale.US,
                 "sample %dx%d seconds=%.3f submitted=%d decoded=%d rendered=%d fps=%.2f mbps=%.2f render_ms=%.2f",
                 format.width, format.height, elapsed, submitted, decoded, rendered, fps, bytes * 8 / elapsed / 1e6, delay));
-            listener.stats(format.width, format.height, fps, wifi);
             double decodeDelay = decoded > 0 ? decodeDelayUs / (double) decoded / 1_000 : 0;
+            listener.stats(format.width, format.height, fps, wifi);
             if (formatAnnounced) {
                 String metrics = String.format(Locale.US, "rx %.1f decode %.1f draw %.1f skip %d errors 0 decode_ms %.1f vsync 0 draw_ms %.1f",
                     submitted / elapsed, decoded / elapsed, fps, skipped, decodeDelay, delay);

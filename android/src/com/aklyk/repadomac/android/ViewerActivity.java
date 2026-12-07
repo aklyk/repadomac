@@ -1,21 +1,26 @@
 package com.aklyk.repadomac.android;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Point;
 import android.graphics.PointF;
 import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.Switch;
@@ -26,6 +31,7 @@ import java.util.List;
 import java.util.UUID;
 
 public final class ViewerActivity extends Activity implements SurfaceHolder.Callback {
+    private enum Page { CLOSED, SETTINGS, DISPLAYS, MAC_ADDRESS, BRIGHTNESS, SCROLLING }
     private static final String MANUAL_MAC_ADDRESS = "manualMacAddress";
     private static final String SCROLL_SENSITIVITY = "scrollSensitivity";
     private static final String SCROLL_ACCELERATION = "scrollAcceleration";
@@ -36,9 +42,14 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private RegionSelector selector;
     private RemoteKeyboardOverlay keyboard;
     private RadialMenu radial;
+    private SettingsSheet sheet;
+    private Page page = Page.CLOSED;
     private TextView status;
+    private TextView waitingDetail;
+    private TextView reconnect;
+    private TextView switchingDisplay;
     private TextView menuHint;
-    private LinearLayout waitingActions;
+    private LinearLayout waiting;
     private StreamViewer viewer;
     private MacDiscovery discovery;
     private TabletFeatures features;
@@ -52,8 +63,12 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private boolean disconnectedByUser;
     private Switch settingsAudio;
     private TextView settingsStats;
+    private TextView settingsDisplay;
+    private TextView settingsUSB;
+    private TextView settingsWiFi;
     private String metrics = "";
     private boolean updatingAudio;
+    private final Runnable hideHint = this::dismissMenuHint;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -92,19 +107,46 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         content.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         keyboard = new RemoteKeyboardOverlay(this, content, viewport, video, preferences, this::sendControl);
         video.setScrollOptions(preferences.getInt(SCROLL_SENSITIVITY, 40), preferences.getBoolean(SCROLL_ACCELERATION, false));
+        sheet = new SettingsSheet(this, this::closeSettings, this::showSettings);
+        waiting = new LinearLayout(this);
+        waiting.setOrientation(LinearLayout.VERTICAL);
+        waiting.setGravity(Gravity.CENTER_HORIZONTAL);
+        waiting.setPadding(sheet.dp(24), 0, sheet.dp(24), 0);
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.repadomac);
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        waiting.addView(icon, new LinearLayout.LayoutParams(sheet.dp(64), sheet.dp(64)));
         status = new TextView(this);
         status.setTextColor(Color.WHITE);
-        status.setBackgroundColor(0xB0222222);
-        status.setPadding(16, 8, 16, 8);
+        status.setTextSize(21);
+        status.setGravity(Gravity.CENTER);
+        status.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        status.setPadding(0, sheet.dp(16), 0, 0);
         status.setText("Waiting for RePadoMac");
-        content.addView(status, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START));
-        waitingActions = new LinearLayout(this);
-        waitingActions.addView(action("Settings", v -> showSettings()));
-        waitingActions.addView(action("Connection", v -> showConnection()));
-        content.addView(waitingActions, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
-        menuHint = action("Swipe inward from either edge for controls", v -> dismissMenuHint());
-        FrameLayout.LayoutParams hintPosition = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        hintPosition.topMargin = (int) (18 * getResources().getDisplayMetrics().density);
+        waiting.addView(status, new LinearLayout.LayoutParams(-2, -2));
+        waitingDetail = new TextView(this);
+        waitingDetail.setTextColor(0xffb7bec8);
+        waitingDetail.setTextSize(14);
+        waitingDetail.setGravity(Gravity.CENTER);
+        waitingDetail.setMaxWidth(sheet.dp(350));
+        waitingDetail.setPadding(0, sheet.dp(8), 0, sheet.dp(10));
+        waiting.addView(waitingDetail, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout actions = new LinearLayout(this);
+        reconnect = sheet.button("Reconnect", this::restartConnection);
+        actions.addView(reconnect, new LinearLayout.LayoutParams(-2, -2));
+        actions.addView(sheet.button("Settings", this::showSettings), new LinearLayout.LayoutParams(-2, -2));
+        waiting.addView(actions, new LinearLayout.LayoutParams(-2, -2));
+        content.addView(waiting, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+
+        switchingDisplay = overlayLabel("Switching display…");
+        FrameLayout.LayoutParams progressPosition = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        progressPosition.topMargin = sheet.dp(16);
+        content.addView(switchingDisplay, progressPosition);
+        switchingDisplay.setVisibility(View.GONE);
+        menuHint = overlayLabel("Swipe in from either edge for controls");
+        menuHint.setOnClickListener(v -> dismissMenuHint());
+        FrameLayout.LayoutParams hintPosition = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        hintPosition.bottomMargin = sheet.dp(24);
         content.addView(menuHint, hintPosition);
         menuHint.setVisibility(View.GONE);
         radial = new RadialMenu(this, new RadialMenu.Delegate() {
@@ -117,16 +159,32 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             @Override public void choose(RadialMenu.Action action, int displayId) { menuAction(action, displayId); }
         });
         content.addView(radial, new FrameLayout.LayoutParams(-1, -1));
+        content.addView(sheet, new FrameLayout.LayoutParams(-1, -1));
         setContentView(window);
+        updateWaiting();
+    }
+
+    private TextView overlayLabel(String text) {
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextSize(13);
+        label.setTextColor(Color.WHITE);
+        label.setPadding(sheet.dp(14), sheet.dp(8), sheet.dp(14), sheet.dp(8));
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(0xe31d1f24);
+        background.setCornerRadius(sheet.dp(8));
+        label.setBackground(background);
+        return label;
     }
 
     private void dismissMenuHint() {
+        content.removeCallbacks(hideHint);
         preferences.edit().putBoolean(USED_RADIAL_MENU, true).apply();
         menuHint.setVisibility(View.GONE);
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
-        if (radial == null || selector != null) return super.dispatchTouchEvent(event);
+        if (radial == null || selector != null || page != Page.CLOSED) return super.dispatchTouchEvent(event);
         return radial.handle(event, super::dispatchTouchEvent, keyboard.visibleBottom());
     }
 
@@ -156,13 +214,21 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void toggleConnection() {
         if (disconnectedByUser) {
-            disconnectedByUser = false;
-            startViewer(viewport.holder());
+            restartConnection();
         } else {
             disconnectedByUser = true;
             stopViewer();
             status.setText("Disconnected");
+            updateWaiting();
         }
+    }
+
+    private void restartConnection() {
+        disconnectedByUser = false;
+        stopViewer();
+        status.setText("Connecting…");
+        updateWaiting();
+        startViewer(viewport.holder());
     }
 
     private void sendControl(int kind, byte[] payload) {
@@ -210,54 +276,79 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         if (previous != null) content.removeView(previous);
     }
 
+    private void openPage(Page next, String title) {
+        keyboard.dismiss();
+        settingsAudio = null;
+        settingsStats = settingsDisplay = settingsUSB = settingsWiFi = null;
+        page = next;
+        sheet.show(title, next != Page.SETTINGS);
+    }
+
+    private void closeSettings() {
+        keyboard.dismiss();
+        settingsAudio = null;
+        settingsStats = settingsDisplay = settingsUSB = settingsWiFi = null;
+        page = Page.CLOSED;
+        sheet.hide();
+    }
+
     private void showSettings() {
         keyboard.reset();
-        LinearLayout items = new LinearLayout(this);
-        items.setOrientation(LinearLayout.VERTICAL);
-        int spacing = (int) (18 * getResources().getDisplayMetrics().density);
-        items.setPadding(spacing, 0, spacing, spacing / 2);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Settings").setView(items)
-            .setPositiveButton("Done", null).create();
-        TextView displays = action("Display source", v -> {
-            dialog.dismiss();
-            showDisplays();
-        });
-        displays.setEnabled(!features.displays().isEmpty() && !features.waitingForDisplay());
-        items.addView(displays);
-        items.addView(action("Connection", v -> {
-            dialog.dismiss();
-            showConnection();
-        }));
-        Switch audio = new Switch(this);
-        audio.setText("Stream system audio");
+        openPage(Page.SETTINGS, "Settings");
+
+        LinearLayout connection = new LinearLayout(this);
+        settingsUSB = sheet.button("USB first", () -> selectConnection(true));
+        settingsWiFi = sheet.button("Wi-Fi only", () -> selectConnection(false));
+        LinearLayout.LayoutParams wifi = new LinearLayout.LayoutParams(0, -2, 1);
+        wifi.rightMargin = sheet.dp(5);
+        connection.addView(settingsWiFi, wifi);
+        connection.addView(settingsUSB, new LinearLayout.LayoutParams(0, -2, 1));
+        sheet.add(connection);
+        settingsStats = sheet.detail(connectionDetails());
+        settingsStats.setSingleLine(true);
+        settingsStats.setEllipsize(TextUtils.TruncateAt.END);
+        updateConnectionSetting();
+
+        sheet.row("Mac address", manualMacAddress == null ? "Automatic ›" : manualMacAddress + " ›",
+            this::chooseMacAddress);
+        sheet.row("Reconnect", "", this::restartConnection);
+
+        sheet.gap(12);
+        settingsDisplay = sheet.row("Display source", "", this::showDisplays);
+        updateDisplaySetting();
+        Switch audio = sheet.switchRow("Stream system audio", features.audioEnabled());
         settingsAudio = audio;
         updateAudioSetting();
         audio.setOnCheckedChangeListener((control, enabled) -> {
             if (!updatingAudio) features.setAudioEnabled(enabled);
         });
-        items.addView(audio);
-        Switch extra = new Switch(this);
-        extra.setText("Show extra keys with keyboard");
-        extra.setChecked(keyboard.linked());
+        Switch extra = sheet.switchRow("Extra keys with keyboard", keyboard.linked());
         extra.setOnCheckedChangeListener((control, enabled) -> keyboard.setLinked(enabled));
-        items.addView(extra);
-        items.addView(action("Brightness", v -> {
-            dialog.dismiss();
-            showBrightness();
-        }));
-        items.addView(action("Scrolling", v -> {
-            dialog.dismiss();
-            showScrolling();
-        }));
-        TextView stats = new TextView(this);
-        stats.setText(metrics);
-        settingsStats = stats;
-        items.addView(stats);
-        dialog.setOnDismissListener(ignored -> {
-            settingsAudio = null;
-            settingsStats = null;
-        });
-        dialog.show();
+        sheet.row("Brightness", "›", this::showBrightness);
+        sheet.row("Scrolling", "›", this::showScrolling);
+    }
+
+    private String connectionDetails() {
+        return videoReady && !metrics.isEmpty() ? metrics : status.getText().toString();
+    }
+
+    private void updateConnectionSetting() {
+        if (settingsUSB == null) return;
+        boolean usb = preferences.getBoolean(StreamViewer.USB_PREFERRED, true);
+        sheet.setModeSelected(settingsUSB, usb);
+        sheet.setModeSelected(settingsWiFi, !usb);
+        String details = connectionDetails();
+        if (!TextUtils.equals(settingsStats.getText(), details)) settingsStats.setText(details);
+    }
+
+    private void selectConnection(boolean usb) {
+        if (!usb && !preferences.contains(StreamViewer.PAIRING_KEY)) {
+            Toast.makeText(this, "Connect by USB once to pair your Mac", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (viewer == null) restartConnection();
+        if (viewer != null) viewer.selectMode(usb);
+        updateConnectionSetting();
     }
 
     private void updateAudioSetting() {
@@ -265,30 +356,44 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         updatingAudio = true;
         settingsAudio.setChecked(features.audioEnabled());
         settingsAudio.setEnabled(features.audioAvailable());
+        settingsAudio.setAlpha(features.audioAvailable() ? 1f : .45f);
         updatingAudio = false;
     }
 
+    private void updateDisplaySetting() {
+        if (settingsDisplay == null) return;
+        String name = "Waiting";
+        for (TabletFeatures.Display display : features.displays()) {
+            if (display.id == features.selectedDisplay()) name = display.name;
+        }
+        boolean available = !features.displays().isEmpty() && !features.waitingForDisplay();
+        settingsDisplay.setText(available ? name + " ›" : name);
+        View row = (View) settingsDisplay.getParent();
+        row.setEnabled(available);
+        row.setAlpha(available ? 1f : .45f);
+    }
+
     private void showScrolling() {
-        LinearLayout items = new LinearLayout(this);
-        items.setOrientation(LinearLayout.VERTICAL);
-        int spacing = (int) (18 * getResources().getDisplayMetrics().density);
-        items.setPadding(spacing, 0, spacing, spacing / 2);
-        TextView percent = new TextView(this);
+        openPage(Page.SCROLLING, "Scrolling");
+        int sensitivity = preferences.getInt(SCROLL_SENSITIVITY, 40);
+        TextView percent = sheet.detail("Sensitivity · " + sensitivity + "%");
         SeekBar scale = new SeekBar(this);
+        ColorStateList accent = ColorStateList.valueOf(0xff78b3ff);
+        scale.setProgressTintList(accent);
+        scale.setThumbTintList(accent);
         scale.setMax(95);
-        scale.setProgress(preferences.getInt(SCROLL_SENSITIVITY, 40) - 5);
+        scale.setProgress(sensitivity - 5);
         scale.setContentDescription("Scroll sensitivity");
-        Switch acceleration = new Switch(this);
-        acceleration.setText("Scroll acceleration");
-        acceleration.setChecked(preferences.getBoolean(SCROLL_ACCELERATION, false));
+        sheet.add(scale);
+        sheet.gap(12);
+        Switch acceleration = sheet.switchRow("Scroll acceleration", preferences.getBoolean(SCROLL_ACCELERATION, false));
         Runnable apply = () -> {
             int current = scale.getProgress() + 5;
             boolean accelerated = acceleration.isChecked();
-            percent.setText(current + "%");
+            percent.setText("Sensitivity · " + current + "%");
             preferences.edit().putInt(SCROLL_SENSITIVITY, current).putBoolean(SCROLL_ACCELERATION, accelerated).apply();
             video.setScrollOptions(current, accelerated);
         };
-        percent.setText((scale.getProgress() + 5) + "%");
         scale.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
                 if (fromUser) apply.run();
@@ -297,26 +402,19 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             @Override public void onStopTrackingTouch(SeekBar bar) {}
         });
         acceleration.setOnCheckedChangeListener((control, enabled) -> apply.run());
-        items.addView(percent);
-        items.addView(scale);
-        items.addView(acceleration);
-        new AlertDialog.Builder(this).setTitle("Scrolling").setView(items).setPositiveButton("Done", null).show();
     }
 
     private void showDisplays() {
+        openPage(Page.DISPLAYS, "Display source");
         List<TabletFeatures.Display> displays = features.displays();
-        if (displays.isEmpty()) return;
-        String[] names = new String[displays.size()];
-        int selected = -1;
-        for (int i = 0; i < displays.size(); i++) {
-            TabletFeatures.Display display = displays.get(i);
-            names[i] = display.name + (display.extended ? " · Extended" : "");
-            if (display.id == features.selectedDisplay()) selected = i;
+        if (displays.isEmpty()) sheet.detail("Waiting for the Mac to report its displays.");
+        for (TabletFeatures.Display display : displays) {
+            String name = display.name + (display.extended ? " · Extended" : "");
+            sheet.row(name, display.id == features.selectedDisplay() ? "✓" : "", () -> {
+                selectDisplay(display.id);
+                showSettings();
+            });
         }
-        new AlertDialog.Builder(this).setTitle("Display source").setSingleChoiceItems(names, selected, (dialog, index) -> {
-            selectDisplay(displays.get(index).id);
-            dialog.dismiss();
-        }).setNegativeButton(android.R.string.cancel, null).show();
     }
 
     private void selectDisplay(int id) {
@@ -328,70 +426,52 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void showBrightness() {
+        openPage(Page.BRIGHTNESS, "Sync brightness");
         String[] modes = {"Off", "Extended display", "Mirror", "Both modes"};
-        AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle("Sync brightness")
-            .setSingleChoiceItems(modes, features.brightnessModes(), (view, mode) -> features.setBrightnessModes(mode))
-            .setPositiveButton("Done", null);
-        if (features.negotiated()) dialog.setNeutralButton("Match current levels", (view, key) -> features.matchBrightness());
-        if (features.brightnessMatched()) dialog.setNegativeButton("Reset match", (view, key) -> features.resetBrightnessMatch());
-        dialog.show();
-    }
-
-    private TextView action(String label, View.OnClickListener onClick) {
-        TextView action = new TextView(this);
-        action.setText(label);
-        action.setTextColor(Color.WHITE);
-        action.setBackgroundColor(0xB0222222);
-        action.setGravity(Gravity.CENTER);
-        action.setMinHeight((int) (48 * getResources().getDisplayMetrics().density));
-        action.setPadding(24, 0, 24, 0);
-        action.setOnClickListener(onClick);
-        return action;
-    }
-
-    private void showConnection() {
-        if (disconnectedByUser) {
-            toggleConnection();
-            return;
+        for (int i = 0; i < modes.length; i++) {
+            int mode = i;
+            sheet.row(modes[i], i == features.brightnessModes() ? "✓" : "", () -> {
+                features.setBrightnessModes(mode);
+                showBrightness();
+            });
         }
-        String[] modes = {"USB first", "Wi-Fi only"};
-        int selected = preferences.getBoolean(StreamViewer.USB_PREFERRED, true) ? 0 : 1;
-        new AlertDialog.Builder(this).setTitle("Connection")
-            .setSingleChoiceItems(modes, selected, (dialog, choice) -> {
-                if (choice == 1 && !preferences.contains(StreamViewer.PAIRING_KEY)) {
-                    Toast.makeText(this, "Connect over USB once to pair", Toast.LENGTH_LONG).show();
-                    return;
-                }
-                if (viewer != null) viewer.selectMode(choice == 0);
-                dialog.dismiss();
-            })
-            .setNeutralButton("Mac address…", (dialog, button) -> chooseMacAddress())
-            .setPositiveButton("Done", null).show();
+        sheet.gap(12);
+        if (features.negotiated()) sheet.row("Match current levels", "", features::matchBrightness);
+        if (features.brightnessMatched()) sheet.row("Reset match", "", () -> {
+            features.resetBrightnessMatch();
+            showBrightness();
+        });
     }
 
     private void chooseMacAddress() {
+        openPage(Page.MAC_ADDRESS, "Mac address");
         EditText address = new EditText(this);
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         address.setSingleLine(true);
         address.setHint("IP address or hostname");
         address.setText(manualMacAddress == null ? "" : manualMacAddress.toString());
-        AlertDialog dialog = new AlertDialog.Builder(this)
-            .setTitle("Mac address")
-            .setView(address)
-            .setNegativeButton(android.R.string.cancel, null)
-            .setNeutralButton("Find automatically", (view, button) -> setMacAddress(null))
-            .setPositiveButton("Save", null)
-            .create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+        sheet.add(address);
+        Runnable save = () -> {
             MacEndpoint endpoint = MacEndpoint.parse(address.getText().toString());
             if (endpoint == null) {
                 address.setError("Enter an IPv4 address or hostname, with optional port");
                 return;
             }
             setMacAddress(endpoint);
-            dialog.dismiss();
-        }));
-        dialog.show();
+            showSettings();
+        };
+        address.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_DONE) return false;
+            save.run();
+            return true;
+        });
+        sheet.gap(8);
+        sheet.row("Save address", "", save);
+        sheet.row("Find automatically", manualMacAddress == null ? "✓" : "", () -> {
+            setMacAddress(null);
+            showSettings();
+        });
     }
 
     private void setMacAddress(MacEndpoint endpoint) {
@@ -425,11 +505,13 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private void startViewer(SurfaceHolder holder) {
         if (!foreground || disconnectedByUser || viewer != null || !holder.getSurface().isValid()) return;
         int generation = ++surfaceGeneration;
-        viewer = new StreamViewer(holder.getSurface(), deviceId, preferences, manualMacAddress, new StreamViewer.Listener() {
+        float refreshRate = getWindowManager().getDefaultDisplay().getRefreshRate();
+        viewer = new StreamViewer(holder.getSurface(), deviceId, preferences, manualMacAddress, refreshRate, new StreamViewer.Listener() {
             @Override public void format(int width, int height, boolean wifi) {
                 runOnUiThread(() -> {
                     if (surfaceGeneration != generation) return;
                     viewport.setFormat(width, height);
+                    metrics = String.format(Locale.US, "%s · %d×%d", wifi ? "Wi-Fi" : "USB", width, height);
                     receivedVideo = true;
                     videoReady = true;
                     updateInputReady();
@@ -440,8 +522,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
             @Override public void stats(int width, int height, double fps, boolean wifi) {
                 runOnUiThread(() -> {
                     if (surfaceGeneration != generation || features.waitingForDisplay() || !videoReady) return;
-                    metrics = String.format(Locale.US, "%d×%d · %.1f FPS · %s", width, height, fps, wifi ? "Wi-Fi" : "USB");
-                    if (settingsStats != null) settingsStats.setText(metrics);
+                    String connection = String.format(Locale.US, "%s · %d×%d", wifi ? "Wi-Fi" : "USB", width, height);
+                    metrics = fps >= 10 ? connection + " · " + Math.round(fps) + " FPS" : connection;
+                    updateConnectionSetting();
                 });
             }
 
@@ -449,7 +532,9 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                 runOnUiThread(() -> {
                     if (surfaceGeneration != generation) return;
                     waitingForVideo();
-                    status.setText(receivedVideo ? "Waiting for the stream to recover…" : message);
+                    status.setText(receivedVideo ? "Reconnecting…" : message);
+                    updateWaiting();
+                    updateConnectionSetting();
                 });
             }
 
@@ -465,6 +550,11 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
                     if (type == 'a') {
                         updateAudioSetting();
                         updateInputReady();
+                    }
+                    if (type == 'M') updateConnectionSetting();
+                    if (type == 'D') {
+                        updateDisplaySetting();
+                        if (page == Page.DISPLAYS) showDisplays();
                     }
                     if (type == 'f') keyboard.receiveFocus(payload);
                     if (type == 'd') {
@@ -524,7 +614,6 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private void waitingForVideo() {
         videoReady = false;
         metrics = "";
-        if (settingsStats != null) settingsStats.setText(metrics);
         resetZoom(false);
         viewport.setEncodedRegion(0);
         viewport.clearSnapshot();
@@ -533,19 +622,35 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         updateInputReady();
     }
 
+    private void updateWaiting() {
+        waiting.setVisibility(videoReady ? View.GONE : View.VISIBLE);
+        reconnect.setVisibility(disconnectedByUser ? View.VISIBLE : View.GONE);
+        boolean needsPairing = !preferences.contains(StreamViewer.PAIRING_KEY);
+        waitingDetail.setVisibility(!disconnectedByUser && needsPairing ? View.VISIBLE : View.GONE);
+        if (needsPairing) {
+            waitingDetail.setText("Open RePadoMac on the Mac, select Android and connect by USB to pair.");
+        }
+    }
+
     private void updateInputReady() {
         boolean ready = videoReady && !features.waitingForDisplay();
         viewport.setStreamVisible(videoReady);
         video.setInputReady(ready);
         keyboard.capabilities(ready && features.negotiated(), features.audioAvailable());
-        status.setVisibility(ready ? View.GONE : View.VISIBLE);
-        waitingActions.setVisibility(ready ? View.GONE : View.VISIBLE);
-        menuHint.setVisibility(ready && !preferences.getBoolean(USED_RADIAL_MENU, false) ? View.VISIBLE : View.GONE);
-        if (features.waitingForDisplay()) status.setText("Switching display…");
+        updateWaiting();
+        switchingDisplay.setVisibility(videoReady && features.waitingForDisplay() ? View.VISIBLE : View.GONE);
+        boolean hint = ready && !preferences.getBoolean(USED_RADIAL_MENU, false);
+        if (hint && menuHint.getVisibility() != View.VISIBLE) content.postDelayed(hideHint, 7_000);
+        if (!hint) content.removeCallbacks(hideHint);
+        menuHint.setVisibility(hint ? View.VISIBLE : View.GONE);
+        updateDisplaySetting();
+        updateConnectionSetting();
     }
 
     @Override public void onBackPressed() {
-        if (selector != null) resetZoom(false);
+        if (page == Page.SETTINGS) closeSettings();
+        else if (page != Page.CLOSED) showSettings();
+        else if (selector != null) resetZoom(false);
         else if (radial.visible()) radial.cancel();
         else super.onBackPressed();
     }
