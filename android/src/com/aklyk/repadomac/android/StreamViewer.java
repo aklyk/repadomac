@@ -17,9 +17,12 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 final class StreamViewer implements Closeable {
@@ -41,8 +44,11 @@ final class StreamViewer implements Closeable {
     private final SharedPreferences preferences;
     private final Listener listener;
     private final Thread worker = new Thread(this::receive, "repadomac-stream");
+    private final ThreadPoolExecutor controlWriter = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+        new ArrayBlockingQueue<>(64), task -> new Thread(task, "repadomac-input"));
     private volatile boolean closed;
     private volatile String wifiHost;
+    private volatile Controls controls;
     private ServerSocket server;
     private Socket connection;
 
@@ -56,18 +62,49 @@ final class StreamViewer implements Closeable {
 
     void start() { worker.start(); }
 
+    void sendControl(int kind, byte[] payload) {
+        Controls target = controls;
+        if (target == null) return;
+        try {
+            controlWriter.execute(() -> {
+                if (controls != target) return;
+                try {
+                    target.link.send(kind, payload);
+                } catch (IOException failure) {
+                    closeQuietly(target.peer);
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            // End the session to let the Mac release any button already held.
+            closeQuietly(target.peer);
+        }
+    }
+
     synchronized void selectHost(String host) {
         if (closed || Objects.equals(wifiHost, host)) return;
         wifiHost = host;
+        controls = null;
         closeQuietly(connection);
         closeQuietly(server);
     }
 
     @Override public synchronized void close() {
         closed = true;
+        controls = null;
         closeQuietly(connection);
         closeQuietly(server);
         worker.interrupt();
+        controlWriter.shutdownNow();
+    }
+
+    private static final class Controls {
+        final Socket peer;
+        final VideoLink link;
+
+        Controls(Socket peer, VideoLink link) {
+            this.peer = peer;
+            this.link = link;
+        }
     }
 
     private void receive() {
@@ -129,7 +166,13 @@ final class StreamViewer implements Closeable {
             if (!pairing[1].equals("-")) editor.putString(PAIRED_HOST, pairing[1]);
             editor.apply();
         }
+        link.send('c', new byte[]{1});
+        synchronized (this) {
+            if (closed || peer.isClosed()) return;
+            controls = new Controls(peer, link);
+        }
         Decoder decoder = null;
+        byte[] configuration = null;
         boolean haveKeyframe = false;
         try {
             while (!closed) {
@@ -139,8 +182,11 @@ final class StreamViewer implements Closeable {
                 if (record.type == 'N') {
                     link.send('N', VideoLink.EMPTY);
                 } else if (record.type == 'H') {
-                    if (decoder != null) decoder.close();
-                    decoder = new Decoder(peer, link, new VideoFormat(body), wifi);
+                    if (decoder == null || !Arrays.equals(body, configuration)) {
+                        if (decoder != null) decoder.close();
+                        decoder = new Decoder(peer, link, new VideoFormat(body), wifi);
+                        configuration = body;
+                    }
                     haveKeyframe = false;
                 } else if (record.type == 'V' && size > 5 && decoder != null) {
                     ByteBuffer payload = ByteBuffer.wrap(body);
@@ -157,6 +203,7 @@ final class StreamViewer implements Closeable {
                 }
             }
         } finally {
+            controls = null;
             if (decoder != null) decoder.close();
         }
     }

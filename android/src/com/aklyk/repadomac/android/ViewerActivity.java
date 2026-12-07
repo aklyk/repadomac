@@ -8,11 +8,11 @@ import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.SurfaceHolder;
-import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.Locale;
@@ -22,13 +22,14 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     private static final String WIFI_HOST = "wifiHost";
     private static final String USE_WIFI = "useWifi";
     private FrameLayout content;
-    private SurfaceView video;
+    private RemoteInputView video;
     private TextView status;
     private TextView switchLink;
     private StreamViewer viewer;
     private SharedPreferences preferences;
     private String deviceId;
     private String wifiHost;
+    private int surfaceGeneration;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -48,7 +49,10 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
         content = new FrameLayout(this);
         content.setBackgroundColor(Color.BLACK);
-        video = new SurfaceView(this);
+        video = new RemoteInputView(this, (kind, payload) -> {
+            StreamViewer active = viewer;
+            if (active != null) active.sendControl(kind, payload);
+        });
         video.getHolder().addCallback(this);
         content.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         status = new TextView(this);
@@ -57,19 +61,27 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
         status.setPadding(16, 8, 16, 8);
         status.setText("Waiting for RePadoMac over " + (wifiHost == null ? "USB" : "Wi-Fi"));
         content.addView(status, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START));
-        switchLink = new TextView(this);
-        switchLink.setTextColor(Color.WHITE);
-        switchLink.setBackgroundColor(0xB0222222);
-        switchLink.setGravity(Gravity.CENTER);
-        switchLink.setMinHeight((int) (48 * getResources().getDisplayMetrics().density));
-        switchLink.setPadding(24, 0, 24, 0);
-        switchLink.setText(wifiHost == null ? "Wi-Fi" : "USB");
-        switchLink.setOnClickListener(v -> {
+        LinearLayout actions = new LinearLayout(this);
+        actions.addView(action("Keyboard", v -> video.showKeyboard()));
+        switchLink = action(wifiHost == null ? "Wi-Fi" : "USB", v -> {
             if (wifiHost == null) chooseMac();
             else selectHost(null);
         });
-        content.addView(switchLink, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
+        actions.addView(switchLink);
+        content.addView(actions, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
         setContentView(content);
+    }
+
+    private TextView action(String label, View.OnClickListener onClick) {
+        TextView action = new TextView(this);
+        action.setText(label);
+        action.setTextColor(Color.WHITE);
+        action.setBackgroundColor(0xB0222222);
+        action.setGravity(Gravity.CENTER);
+        action.setMinHeight((int) (48 * getResources().getDisplayMetrics().density));
+        action.setPadding(24, 0, 24, 0);
+        action.setOnClickListener(onClick);
+        return action;
     }
 
     private void chooseMac() {
@@ -102,6 +114,7 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void selectHost(String host) {
         wifiHost = host;
+        video.setInputReady(false);
         SharedPreferences.Editor editor = preferences.edit().putBoolean(USE_WIFI, host != null);
         if (host != null) editor.putString(WIFI_HOST, host);
         editor.apply();
@@ -110,38 +123,46 @@ public final class ViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     @Override public void surfaceCreated(SurfaceHolder holder) {
+        int generation = ++surfaceGeneration;
         viewer = new StreamViewer(holder.getSurface(), deviceId, preferences, wifiHost, new StreamViewer.Listener() {
             @Override public void format(int width, int height, boolean wifi) {
                 runOnUiThread(() -> {
-                    if (wifi != (wifiHost != null)) return;
+                    if (surfaceGeneration != generation || wifi != (wifiHost != null)) return;
                     if (content.getWidth() > 0 && content.getHeight() > 0) {
                         double scale = Math.min(content.getWidth() / (double) width,
                                                 content.getHeight() / (double) height);
                         video.setLayoutParams(new FrameLayout.LayoutParams(
                             (int) Math.round(width * scale), (int) Math.round(height * scale), Gravity.CENTER));
                     }
+                    video.setInputReady(true);
                     status.setText(width + "×" + height + " · " + (wifi ? "Wi-Fi" : "USB"));
                 });
             }
 
             @Override public void stats(int width, int height, double fps, boolean wifi) {
                 runOnUiThread(() -> {
-                    if (wifi != (wifiHost != null)) return;
+                    if (surfaceGeneration != generation || wifi != (wifiHost != null)) return;
                     status.setText(String.format(Locale.US, "%d×%d · %.1f FPS to surface · %s",
                                                  width, height, fps, wifi ? "Wi-Fi" : "USB"));
                 });
             }
 
-            @Override public void status(String message) { showStatus(message); }
+            @Override public void status(String message) {
+                runOnUiThread(() -> {
+                    if (surfaceGeneration != generation) return;
+                    video.setInputReady(false);
+                    status.setText(message);
+                });
+            }
         });
         viewer.start();
     }
 
-    private void showStatus(String message) { runOnUiThread(() -> status.setText(message)); }
-
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
 
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        surfaceGeneration++;
+        video.setInputReady(false);
         if (viewer != null) {
             viewer.close();
             viewer = null;
