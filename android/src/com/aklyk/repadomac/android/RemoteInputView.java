@@ -2,6 +2,7 @@ package com.aklyk.repadomac.android;
 
 import android.content.Context;
 import android.graphics.PointF;
+import android.icu.text.BreakIterator;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -13,6 +14,7 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 final class RemoteInputView extends View {
     interface Sender {
@@ -43,7 +45,7 @@ final class RemoteInputView extends View {
     private boolean acceleration;
     private float sensitivity = 40 * SCROLL_PER_PERCENT;
     private int latchedModifiers;
-    private long inputGeneration;
+    private KeyboardConnection keyboardConnection;
     private long multiSince, lastScrollAt;
     private boolean multiFinished;
     private boolean fingersMoved;
@@ -79,11 +81,11 @@ final class RemoteInputView extends View {
             multiFinished = true;
             pendingAction = NO_ACTION;
             pendingPoint = null;
-            inputGeneration++;
             latchedModifiers = 0;
             hideKeyboard();
         }
         this.ready = ready;
+        if (ready && hasFocus()) inputMethodManager().restartInput(this);
     }
 
     void setCapabilities(boolean phasedScroll, boolean pointerModifiers) {
@@ -96,20 +98,41 @@ final class RemoteInputView extends View {
         this.acceleration = acceleration;
     }
 
-    void setLatchedModifiers(int modifiers) { latchedModifiers = modifiers & 15; }
+    void setLatchedModifiers(int modifiers) {
+        int flags = modifiers & 15;
+        if (latchedModifiers == flags) return;
+        latchedModifiers = flags;
+        endComposition();
+    }
 
     void extraKey(int code) {
-        if (ready) sendKey(code, latchedModifiers);
+        if (!ready) return;
+        endComposition();
+        sendKey(code, latchedModifiers);
     }
 
     void showKeyboard() {
         if (ready && requestFocus()) {
-            getContext().getSystemService(InputMethodManager.class).showSoftInput(this, InputMethodManager.SHOW_IMPLICIT);
+            InputMethodManager manager = inputMethodManager();
+            if (keyboardConnection == null) manager.restartInput(this);
+            manager.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT);
         }
     }
 
     void hideKeyboard() {
-        getContext().getSystemService(InputMethodManager.class).hideSoftInputFromWindow(getWindowToken(), 0);
+        keyboardConnection = null;
+        inputMethodManager().hideSoftInputFromWindow(getWindowToken(), 0);
+    }
+
+    private InputMethodManager inputMethodManager() {
+        return getContext().getSystemService(InputMethodManager.class);
+    }
+
+    private void endComposition() {
+        if (keyboardConnection == null || keyboardConnection.composing.isEmpty()) return;
+        // The cursor or modifiers changed outside the IME. Ignore any late edits for the old word.
+        keyboardConnection = null;
+        inputMethodManager().restartInput(this);
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
@@ -338,6 +361,7 @@ final class RemoteInputView extends View {
     }
 
     private void pointer(int phase, float x, float y, int modifiers) {
+        if (phase == 0) endComposition();
         if (!pointerModifiers) modifiers = 0;
         ByteBuffer data = ByteBuffer.allocate(phase == 0 && modifiers != 0 ? 6 : 5);
         data.put((byte) phase);
@@ -347,6 +371,7 @@ final class RemoteInputView extends View {
     }
 
     private void rightClick(float x, float y) {
+        endComposition();
         sender.send('R', point(ByteBuffer.allocate(4), x, y).array());
     }
 
@@ -370,48 +395,95 @@ final class RemoteInputView extends View {
         settings.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
         settings.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
-        long generation = inputGeneration;
-        return new BaseInputConnection(this, false) {
-            private String composing = "";
+        keyboardConnection = new KeyboardConnection();
+        return keyboardConnection;
+    }
 
-            private boolean current() { return ready && generation == inputGeneration; }
+    private final class KeyboardConnection extends BaseInputConnection {
+        private final BreakIterator previousCharacters = BreakIterator.getCharacterInstance(Locale.ROOT);
+        private final BreakIterator nextCharacters = BreakIterator.getCharacterInstance(Locale.ROOT);
+        private String composing = "";
 
-            @Override public boolean commitText(CharSequence text, int cursor) {
-                if (!current()) return false;
-                composing = "";
-                sendText(text.toString(), latchedModifiers);
-                return true;
-            }
+        KeyboardConnection() { super(RemoteInputView.this, false); }
 
-            @Override public boolean setComposingText(CharSequence text, int cursor) {
-                if (!current()) return false;
-                composing = text.toString();
-                return true;
-            }
+        private boolean current() { return ready && keyboardConnection == this; }
 
-            @Override public boolean finishComposingText() {
-                if (current() && !composing.isEmpty()) sendText(composing, latchedModifiers);
-                composing = "";
-                return true;
-            }
+        private boolean shortcut() { return (latchedModifiers & 7) != 0; }
 
-            @Override public boolean deleteSurroundingText(int before, int after) {
-                if (!current()) return false;
-                if (!composing.isEmpty() && before > 0) {
-                    int count = Math.min(before, composing.codePointCount(0, composing.length()));
-                    composing = composing.substring(0, composing.offsetByCodePoints(composing.length(), -count));
-                    before -= count;
+        @Override public boolean commitText(CharSequence text, int cursor) {
+            if (!current()) return false;
+            if (shortcut() || composing.isEmpty()) sendText(text.toString(), latchedModifiers);
+            else replaceComposition(text.toString());
+            composing = "";
+            return true;
+        }
+
+        @Override public boolean setComposingText(CharSequence text, int cursor) {
+            if (!current()) return false;
+            replaceComposition(text.toString());
+            return true;
+        }
+
+        @Override public boolean finishComposingText() {
+            if (!current()) return false;
+            if (shortcut()) sendText(composing, latchedModifiers);
+            composing = "";
+            return true;
+        }
+
+        private void replaceComposition(String next) {
+            if (!shortcut()) {
+                boolean shifted = (latchedModifiers & 8) != 0;
+                String previousText = shifted ? composing.toUpperCase(Locale.ROOT) : composing;
+                String nextText = shifted ? next.toUpperCase(Locale.ROOT) : next;
+                // Replace whole characters when the IME edits accents or emoji.
+                previousCharacters.setText(previousText);
+                nextCharacters.setText(nextText);
+                int common = 0;
+                int previousEnd = previousCharacters.next();
+                int nextEnd = nextCharacters.next();
+                while (previousEnd != BreakIterator.DONE && previousEnd == nextEnd &&
+                       previousText.regionMatches(common, nextText, common, previousEnd - common)) {
+                    common = previousEnd;
+                    previousEnd = previousCharacters.next();
+                    nextEnd = nextCharacters.next();
                 }
-                for (int i = 0; i < Math.min(before, 64); i++) sendKey(51, latchedModifiers);
-                return true;
+                for (; previousEnd != BreakIterator.DONE; previousEnd = previousCharacters.next()) {
+                    sendKey(51, 0);
+                }
+                sendText(nextText.substring(common), 0);
             }
+            composing = next;
+        }
 
-            @Override public boolean sendKeyEvent(KeyEvent event) {
-                if (!current()) return false;
-                if (event.getAction() == KeyEvent.ACTION_DOWN) return forwardKey(event);
-                return true;
+        @Override public boolean deleteSurroundingText(int before, int after) {
+            return deleteBefore(before, false);
+        }
+
+        @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+            return deleteBefore(before, true);
+        }
+
+        private boolean deleteBefore(int before, boolean codePoints) {
+            if (!current()) return false;
+            if (!composing.isEmpty() && before > 0) {
+                int length = composing.length();
+                int units = codePoints ? composing.codePointCount(0, length) : length;
+                int count = Math.min(before, units);
+                int end = codePoints ? composing.offsetByCodePoints(length, -count) : length - count;
+                if (end > 0 && end < length && Character.isLowSurrogate(composing.charAt(end))) end--;
+                replaceComposition(composing.substring(0, end));
+                before -= count;
             }
-        };
+            for (int i = 0; i < Math.min(before, 64); i++) sendKey(51, latchedModifiers);
+            return true;
+        }
+
+        @Override public boolean sendKeyEvent(KeyEvent event) {
+            if (!current()) return false;
+            if (event.getAction() == KeyEvent.ACTION_DOWN) return forwardKey(event);
+            return true;
+        }
     }
 
     @Override public boolean onKeyDown(int code, KeyEvent event) {
@@ -421,12 +493,17 @@ final class RemoteInputView extends View {
     private boolean forwardKey(KeyEvent event) {
         int mods = modifiers(event.getMetaState()) | latchedModifiers;
         int key = macKey(event.getKeyCode());
+        if (key == 51 && mods == 0 && keyboardConnection != null && !keyboardConnection.composing.isEmpty()) {
+            return keyboardConnection.deleteBefore(1, true);
+        }
         if (key >= 0) {
+            endComposition();
             sendKey(key, mods);
             return true;
         }
         int unicode = event.getUnicodeChar(event.getMetaState() & (KeyEvent.META_SHIFT_ON | KeyEvent.META_CAPS_LOCK_ON));
         if (unicode <= 0 || !Character.isValidCodePoint(unicode)) return false;
+        endComposition();
         sendText(new String(Character.toChars(unicode)), mods);
         return true;
     }
