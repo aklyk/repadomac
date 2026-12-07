@@ -14,6 +14,7 @@ final class Engine {
     private var transitioning = false
     var usbDevice: String?
     var androidStream: AndroidStreamProfile?
+    var androidListenerPort: UInt16?
     private var capture: ScreenCaptureEngine?
     private var cursorStream: CursorStream?
     private var iproxy: Process?
@@ -280,9 +281,10 @@ final class Engine {
         let settings = Settings.shared
         let virtualDisplayID = isVirtualDisplay(display) ? display.displayID : pickVirtualDisplay()?.displayID
         let host = H264Host(display: display, virtualDisplayID: virtualDisplayID, scale: scale,
-                            fps: settings.fps, wifiFPS: androidStream == nil ? settings.wifiFPS : settings.fps,
-                            usbPreferred: settings.useUSB, touchEnabled: settings.touchEnabled,
-                            device: usbDevice, androidStream: androidStream)
+                            fps: settings.fps, wifiFPS: androidStream == nil && !settings.androidMode ? settings.wifiFPS : settings.fps,
+                            usbPreferred: androidStream?.link.usesUSB ?? settings.useUSB, touchEnabled: settings.touchEnabled,
+                            device: usbDevice, androidStream: androidStream, androidMode: settings.androidMode,
+                            androidListenerPort: androidListenerPort)
         h264 = host
         publishRemoteDisplayList(displays, to: host)
         host.onLink = { [weak self, weak host] link in
@@ -291,6 +293,7 @@ final class Engine {
                 self.state?.clientCount = link == nil ? 0 : 1
                 self.state?.iPadBattery = nil
                 if let link { self.state?.connection = link }
+                self.state?.frameSize = host.frameSize
                 self.state?.h264Paired = Settings.shared.hasH264Pairing
             }
         }
@@ -480,7 +483,7 @@ final class Engine {
     /// Frame rate can change without interrupting the stream.
     func applyFrameRate() async {
         let fps = Settings.shared.fps
-        h264?.updateFPS(fps, wifiFPS: androidStream == nil ? Settings.shared.wifiFPS : fps)
+        h264?.updateFPS(fps, wifiFPS: androidStream == nil && !Settings.shared.androidMode ? Settings.shared.wifiFPS : fps)
         await capture?.updateFrameRate(fps)
     }
 

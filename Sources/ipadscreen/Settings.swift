@@ -14,6 +14,7 @@ final class Settings {
     static let shared = Settings()
     static let usbBitratePresets = [1_500, 2_600, 4_000, 6_000, 8_000, 12_000]  // kbps
     static let wifiBitratePresets = [800, 1_500, 2_600, 3_200, 4_000, 6_000, 8_000, 12_000]
+    static let androidWiFiBitratePresets = [12_000, 16_000, 20_000]
 
     /// Called whenever a setting changes. The engine and the UI subscribe.
     var onChange: ((Settings) -> Void)?
@@ -41,11 +42,15 @@ final class Settings {
         static let systemAudioEnabled = "systemAudioEnabled"
         static let showIPadBatteryPercentage = "showIPadBatteryPercentage"
         static let h264Devices = "h264Devices"
+        static let h264AndroidDevices = "h264AndroidDevices"
+        static let androidMode = "androidMode"
+        static let androidUseUSB = "androidUseUSB"
+        static let androidWiFiBitrate = "androidWiFiBitrateKbps"
     }
 
     private init() {
         let arguments = CommandLine.arguments
-        if (arguments.contains("--android-usb") || arguments.contains("--android-wifi")),
+        if arguments.contains(where: { $0 == "--android" || $0 == "--android-usb" || $0 == "--android-wifi" }),
            let androidDefaults = UserDefaults(suiteName: "com.aklyk.repadomac.android-usb") {
             defaults = androidDefaults
         } else {
@@ -58,6 +63,9 @@ final class Settings {
             Key.wifiFPS: 30,
             Key.usbBitrate: 4_000,
             Key.wifiBitrate: 2_600,
+            Key.androidMode: false,
+            Key.androidUseUSB: true,
+            Key.androidWiFiBitrate: 16_000,
             Key.touchEnabled: true,
             Key.clipboardSyncEnabled: true,
             Key.systemAudioEnabled: false,
@@ -119,8 +127,13 @@ final class Settings {
     }
 
     var useUSB: Bool {
-        get { read { defaults.bool(forKey: Key.useUSB) } }
-        set { write { defaults.set(newValue, forKey: Key.useUSB) } }
+        get { read { defaults.bool(forKey: connectionModeKey) } }
+        set { write { defaults.set(newValue, forKey: connectionModeKey) } }
+    }
+
+    private var connectionModeKey: String {
+        let h264 = defaults.string(forKey: Key.codec) == ScreenCodec.h264.rawValue
+        return h264 && defaults.bool(forKey: Key.androidMode) ? Key.androidUseUSB : Key.useUSB
     }
 
     var codec: ScreenCodec {
@@ -141,6 +154,16 @@ final class Settings {
     var wifiBitrateKbps: Int {
         get { read { nearestBitrate(defaults.integer(forKey: Key.wifiBitrate), in: Self.wifiBitratePresets) } }
         set { write { defaults.set(nearestBitrate(newValue, in: Self.wifiBitratePresets), forKey: Key.wifiBitrate) } }
+    }
+
+    var androidMode: Bool {
+        get { read { defaults.bool(forKey: Key.androidMode) } }
+        set { write { defaults.set(newValue, forKey: Key.androidMode) } }
+    }
+
+    var androidWiFiBitrateKbps: Int {
+        get { read { nearestBitrate(defaults.integer(forKey: Key.androidWiFiBitrate), in: Self.androidWiFiBitratePresets) } }
+        set { write { defaults.set(nearestBitrate(newValue, in: Self.androidWiFiBitratePresets), forKey: Key.androidWiFiBitrate) } }
     }
 
     /// Older releases stored arbitrary slider positions. Match the closest
@@ -178,19 +201,41 @@ final class Settings {
     }
 
     var hasH264Pairing: Bool {
-        read { !(defaults.dictionary(forKey: Key.h264Devices) ?? [:]).isEmpty }
+        read {
+            let android = defaults.bool(forKey: Key.androidMode)
+            let androidDevices = Set(defaults.stringArray(forKey: Key.h264AndroidDevices) ?? [])
+            return (defaults.dictionary(forKey: Key.h264Devices) ?? [:]).keys.contains {
+                androidDevices.contains($0) == android
+            }
+        }
     }
 
-    func storeH264Key(_ key: String, for id: String) {
+    func h264DeviceIsAndroid(_ id: String) -> Bool {
+        read { defaults.stringArray(forKey: Key.h264AndroidDevices)?.contains(id) == true }
+    }
+
+    func storeH264Key(_ key: String, for id: String, android: Bool) {
         write {
             var devices = defaults.dictionary(forKey: Key.h264Devices) as? [String: String] ?? [:]
             devices[id] = key
             defaults.set(devices, forKey: Key.h264Devices)
+            var androidDevices = Set(defaults.stringArray(forKey: Key.h264AndroidDevices) ?? [])
+            if android { androidDevices.insert(id) }
+            else { androidDevices.remove(id) }
+            defaults.set(Array(androidDevices).sorted(), forKey: Key.h264AndroidDevices)
         }
     }
 
     func forgetH264Devices() {
-        write { defaults.removeObject(forKey: Key.h264Devices) }
+        write {
+            let android = defaults.bool(forKey: Key.androidMode)
+            let androidDevices = Set(defaults.stringArray(forKey: Key.h264AndroidDevices) ?? [])
+            let devices = (defaults.dictionary(forKey: Key.h264Devices) ?? [:]).filter {
+                androidDevices.contains($0.key) != android
+            }
+            defaults.set(devices, forKey: Key.h264Devices)
+            if android { defaults.removeObject(forKey: Key.h264AndroidDevices) }
+        }
     }
 
     /// ID of the mirrored display. 0 means pick automatically.
@@ -270,8 +315,9 @@ final class Settings {
         lock.lock()
         if options.fpsWasSet { defaults.set(options.fps, forKey: Key.fps) }
         if options.scaleWasSet { defaults.set(options.scale, forKey: Key.scale) }
-        if let usb = options.forceUSB { defaults.set(usb, forKey: Key.useUSB) }
         if let codec = options.codec { defaults.set(codec.rawValue, forKey: Key.codec) }
+        if options.androidMode { defaults.set(true, forKey: Key.androidMode) }
+        if let usb = options.forceUSB { defaults.set(usb, forKey: connectionModeKey) }
         if let port = options.port { defaults.set(Int(port), forKey: Key.port) }
         lock.unlock()
     }

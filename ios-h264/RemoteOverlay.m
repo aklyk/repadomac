@@ -424,20 +424,28 @@ static void icon(CGContextRef ctx, CGPoint point, IPSRemoteMenuAction action,
     }
     NSInteger selection = [self selectionAt:point];
     NSInteger displaySelection = -1;
+    BOOL displayBridge = NO;
     if (_wheel.displayChoices.count &&
         (selection == DisplayActionIndex || _wheel.selection == DisplayActionIndex)) {
         CGFloat dx = _leftEdge ? point.x - _anchor.x : _anchor.x - point.x;
         CGFloat dy = point.y - _anchor.y;
+        CGFloat distance = hypot(dx, dy), angle = atan2(dy, dx);
+        BOOL visibleDisplaySector = selection == DisplayActionIndex && distance <= WheelOuterRadius;
         displaySelection = displayChoiceAtPoint(dx, dy, _wheel.displayChoices.count);
         if (displaySelection >= 0) selection = DisplayActionIndex;
-        else if (selection == DisplayActionIndex && hypot(dx, dy) >= DisplayArcInnerRadius) selection = -1;
+        else if (!visibleDisplaySector && distance >= WheelOuterRadius - 24 && distance < DisplayArcInnerRadius &&
+                 angle >= DisplayArcStart - M_PI * 8 / 180 && angle < DisplayArcEnd + M_PI * 8 / 180) {
+            // Keep the arc visible while the finger crosses the space between the two rings.
+            selection = DisplayActionIndex;
+            displayBridge = YES;
+        } else if (!visibleDisplaySector && selection == DisplayActionIndex) selection = -1;
     }
     if (swipe.state == UIGestureRecognizerStateEnded) {
         [self closeWheel];
         if (displaySelection >= 0) {
             NSDictionary *choice = [_wheel.displayChoices objectAtIndex:(NSUInteger)displaySelection];
             [_delegate remoteDisplaySelected:[[choice objectForKey:@"id"] unsignedIntValue]];
-        } else if (selection >= 0) {
+        } else if (selection >= 0 && !displayBridge) {
             [_delegate remoteMenuSelected:[_wheel actionAtIndex:(NSUInteger)selection]];
         }
     } else if (selection != _wheel.selection || displaySelection != _wheel.displaySelection) {

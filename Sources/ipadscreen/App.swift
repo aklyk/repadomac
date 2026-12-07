@@ -20,6 +20,7 @@ struct Options {
     var codec: ScreenCodec?
     var device: String?
     var androidStream: AndroidStreamProfile?
+    var androidMode = false
 }
 
 func parseArguments() -> Options {
@@ -88,6 +89,9 @@ func parseArguments() -> Options {
                 exit(2)
             }
             opts.androidStream = profile
+        case "--android":
+            opts.androidMode = true
+            opts.codec = .h264
         case "--headless", "-H":
             opts.headless = true
         case "--verbose", "-v":
@@ -133,6 +137,7 @@ func printUsage() {
                            run a headless H.264 host over ADB (2048x1536 at 30000 kbps)
           --android-wifi [<kbps>]
                            run the paired Android Wi-Fi host (1600x1200 at 16000 kbps)
+          --android        use Android USB first and encrypted Wi-Fi in the same H.264 host
       -v, --verbose         verbose logging
       -h, --help            show this help
 
@@ -172,7 +177,8 @@ private struct MenuBarIcon: View {
 
     var body: some View {
         if let battery = state.iPadBattery {
-            IPadBatteryMenuIcon(battery: battery, showsPercentage: state.showIPadBatteryPercentage)
+            TabletBatteryMenuIcon(battery: battery, tabletName: state.tabletName,
+                                  showsPercentage: state.showIPadBatteryPercentage)
                 .equatable()
         } else {
             Image(systemName: state.isRunning
@@ -182,8 +188,9 @@ private struct MenuBarIcon: View {
     }
 }
 
-private struct IPadBatteryMenuIcon: View, Equatable {
+private struct TabletBatteryMenuIcon: View, Equatable {
     let battery: IPadBatteryStatus
+    let tabletName: String
     let showsPercentage: Bool
 
     private var batterySymbol: String {
@@ -199,8 +206,8 @@ private struct IPadBatteryMenuIcon: View, Equatable {
             }
         }
         .accessibilityLabel(battery.onExternalPower
-            ? "iPad battery \(battery.percentage) percent, connected to power"
-            : "iPad battery \(battery.percentage) percent")
+            ? "\(tabletName) battery \(battery.percentage) percent, connected to power"
+            : "\(tabletName) battery \(battery.percentage) percent")
     }
 
     private func statusImage() -> NSImage? {
@@ -288,9 +295,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Settings.shared.applyCommandLine(options)
         engine.usbDevice = options.device
         engine.androidStream = options.androidStream
+        engine.androidListenerPort = options.androidMode ? options.port : nil
         state.targetFPS = Settings.shared.fps
         state.useUSB = Settings.shared.useUSB
         state.codec = Settings.shared.codec
+        state.androidMode = Settings.shared.androidMode
         state.scale = Settings.shared.scale
 
         // --list and --headless run without UI; close the window that
@@ -365,6 +374,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         state.onCodecChanged = { [weak self] in
+            Task { @MainActor in await self?.engine.applyScale() }
+        }
+        state.onTabletChanged = { [weak self] in
+            self?.state.h264Paired = Settings.shared.hasH264Pairing
             Task { @MainActor in await self?.engine.applyScale() }
         }
         state.onBitrateChanged = { [weak self] in self?.engine.applyBitrate() }
@@ -516,6 +529,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case .wifi:
                     print("Waiting for the paired Android viewer on \(localIPAddress() ?? "<mac-ip>"):\(AndroidStreamProfile.Link.wifiPort).")
                 }
+            } else if options.androidMode {
+                let port = options.port ?? H264Wire.wifiPort
+                print("Open RePadoMac on Android and pair over USB. Wi-Fi listens on \(port).")
             } else {
                 print("Open RePadoMac on the iPad. Connect USB once to enable Wi-Fi pairing.")
             }

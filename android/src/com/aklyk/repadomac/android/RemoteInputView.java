@@ -1,10 +1,11 @@
 package com.aklyk.repadomac.android;
 
 import android.content.Context;
+import android.graphics.PointF;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
-import android.view.SurfaceView;
+import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
@@ -13,27 +14,49 @@ import android.view.inputmethod.InputMethodManager;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
-final class RemoteInputView extends SurfaceView {
+final class RemoteInputView extends View {
     interface Sender {
         void send(int kind, byte[] payload);
     }
 
-    private enum Touch { IDLE, TAP, DRAG, TWO_FINGERS, SCROLL, IGNORE }
+    interface Callbacks {
+        void tapped(PointF source);
+        void typed();
+        void systemGesture();
+    }
+
+    private enum Touch { IDLE, TAP, DRAG, MULTI, SCROLL, PINCH, IGNORE }
 
     private final Sender sender;
+    private final VideoViewport viewport;
+    private final Callbacks callbacks;
     private final int slop;
-    private final float scrollScale;
+    private final float density;
     private Touch touch = Touch.IDLE;
     private boolean ready;
+    private boolean phasedScroll;
+    private boolean pointerModifiers;
+    private boolean acceleration;
+    private float sensitivity = .4f;
+    private int latchedModifiers;
     private long inputGeneration;
-    private long twoFingersSince;
+    private long multiSince, lastScrollAt;
     private float startX, startY, lastX, lastY, scrollX, scrollY;
+    private float startSpread, lastSpread, pinchRemainder;
+    private final Runnable hold = () -> {
+        if (ready && touch == Touch.TAP) {
+            rightClick(startX, startY);
+            touch = Touch.IGNORE;
+        }
+    };
 
-    RemoteInputView(Context context, Sender sender) {
+    RemoteInputView(Context context, VideoViewport viewport, Sender sender, Callbacks callbacks) {
         super(context);
         this.sender = sender;
+        this.viewport = viewport;
+        this.callbacks = callbacks;
         slop = ViewConfiguration.get(context).getScaledTouchSlop();
-        scrollScale = 1 / getResources().getDisplayMetrics().density;
+        density = getResources().getDisplayMetrics().density;
         setFocusable(true);
         setFocusableInTouchMode(true);
     }
@@ -42,10 +65,28 @@ final class RemoteInputView extends SurfaceView {
         if (this.ready == ready) return;
         this.ready = ready;
         if (!ready) {
+            removeCallbacks(hold);
             inputGeneration++;
             touch = Touch.IDLE;
+            latchedModifiers = 0;
             hideKeyboard();
         }
+    }
+
+    void setCapabilities(boolean phasedScroll, boolean pointerModifiers) {
+        this.phasedScroll = phasedScroll;
+        this.pointerModifiers = pointerModifiers;
+    }
+
+    void setScrollOptions(int percent, boolean acceleration) {
+        sensitivity = Math.max(5, Math.min(100, percent)) / 100f;
+        this.acceleration = acceleration;
+    }
+
+    void setLatchedModifiers(int modifiers) { latchedModifiers = modifiers & 15; }
+
+    void extraKey(int code) {
+        if (ready) sendKey(code, latchedModifiers);
     }
 
     void showKeyboard() {
@@ -54,7 +95,7 @@ final class RemoteInputView extends SurfaceView {
         }
     }
 
-    private void hideKeyboard() {
+    void hideKeyboard() {
         getContext().getSystemService(InputMethodManager.class).hideSoftInputFromWindow(getWindowToken(), 0);
     }
 
@@ -72,26 +113,29 @@ final class RemoteInputView extends SurfaceView {
                 if ((event.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
                     rightClick(x, y);
                     touch = Touch.IGNORE;
-                }
+                } else postDelayed(hold, ViewConfiguration.getLongPressTimeout());
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
                 finishGesture(true);
-                if (event.getPointerCount() != 2) {
+                if (event.getPointerCount() > 4) {
                     touch = Touch.IGNORE;
                     break;
                 }
-                startX = lastX = (x + event.getX(1)) * 0.5f;
-                startY = lastY = (y + event.getY(1)) * 0.5f;
-                twoFingersSince = event.getEventTime();
-                scrollX = scrollY = 0;
-                touch = Touch.TWO_FINGERS;
+                PointF center = centroid(event);
+                startX = lastX = center.x;
+                startY = lastY = center.y;
+                startSpread = lastSpread = spread(event, center);
+                multiSince = event.getEventTime();
+                scrollX = scrollY = pinchRemainder = 0;
+                touch = Touch.MULTI;
                 break;
             case MotionEvent.ACTION_MOVE:
-                if (touch == Touch.TWO_FINGERS || touch == Touch.SCROLL) {
-                    moveTwoFingers((x + event.getX(1)) * 0.5f, (y + event.getY(1)) * 0.5f);
+                if (touch == Touch.MULTI || touch == Touch.SCROLL || touch == Touch.PINCH) {
+                    if (event.getPointerCount() == 2) moveTwoFingers(event);
                 } else {
                     if (touch == Touch.TAP && pastSlop(x, y)) {
-                        pointer(0, startX, startY, modifiers(event.getMetaState()));
+                        removeCallbacks(hold);
+                        pointer(0, startX, startY, modifiers(event.getMetaState()) | latchedModifiers);
                         touch = Touch.DRAG;
                     }
                     if (touch == Touch.DRAG) pointer(1, x, y, 0);
@@ -100,16 +144,15 @@ final class RemoteInputView extends SurfaceView {
                 }
                 break;
             case MotionEvent.ACTION_POINTER_UP:
-                if (touch == Touch.TWO_FINGERS && event.getEventTime() - twoFingersSince < 350) {
-                    rightClick(startX, startY);
-                }
+                if (touch == Touch.MULTI) recognize(event);
                 finishGesture(false);
                 touch = Touch.IGNORE;
                 break;
             case MotionEvent.ACTION_UP:
                 if (touch == Touch.TAP) {
-                    pointer(0, x, y, modifiers(event.getMetaState()));
+                    pointer(0, x, y, modifiers(event.getMetaState()) | latchedModifiers);
                     pointer(2, x, y, 0);
+                    callbacks.tapped(viewport.sourcePoint(x, y));
                     performClick();
                 }
                 lastX = x;
@@ -141,31 +184,101 @@ final class RemoteInputView extends SurfaceView {
         return Math.hypot(x - startX, y - startY) >= slop;
     }
 
-    private void moveTwoFingers(float x, float y) {
-        if (touch == Touch.TWO_FINGERS) {
-            if (!pastSlop(x, y)) return;
-            touch = Touch.SCROLL;
-            scroll(0, 0, x, y, 1);
-        } else {
-            scrollX += (x - lastX) * scrollScale;
-            scrollY += (y - lastY) * scrollScale;
+    private void moveTwoFingers(MotionEvent event) {
+        PointF center = centroid(event);
+        float distance = spread(event, center);
+        long time = event.getEventTime();
+        if (touch == Touch.MULTI) {
+            if (time - multiSince < 65) return;
+            float separation = Math.abs(distance - startSpread);
+            double travel = Math.hypot(center.x - startX, center.y - startY);
+            if (separation >= 7 * density && separation >= travel * .4 && startSpread >= 8 * density) {
+                touch = Touch.PINCH;
+            } else if (pastSlop(center.x, center.y)) {
+                touch = Touch.SCROLL;
+                if (phasedScroll) scroll(0, 0, center.x, center.y, 1);
+            } else {
+                return;
+            }
+        } else if (touch == Touch.SCROLL) {
+            float dx = center.x - lastX, dy = center.y - lastY;
+            float scale = sensitivity * viewport.scrollScale() / density;
+            if (acceleration && time > lastScrollAt) {
+                double speed = 1000 * Math.hypot(dx, dy) / (density * (time - lastScrollAt));
+                float ramp = Math.max(0, Math.min(1, (float) (speed - 160) / 640));
+                scale *= 1 + ramp * ramp * (3 - 2 * ramp);
+            }
+            scrollX = Math.max(-200, Math.min(200, scrollX + dx * scale));
+            scrollY = Math.max(-200, Math.min(200, scrollY + dy * scale));
             int horizontal = (int) scrollX;
             int vertical = (int) scrollY;
             scrollX -= horizontal;
             scrollY -= vertical;
-            if (horizontal != 0 || vertical != 0) scroll(horizontal, vertical, x, y, 2);
+            if (horizontal != 0 || vertical != 0) scroll(horizontal, vertical, center.x, center.y, phasedScroll ? 2 : 0);
+        } else if (lastSpread > 0) {
+            pinchRemainder += (distance / lastSpread - 1) * 120;
+            int amount = Math.max(-120, Math.min(120, (int) pinchRemainder));
+            if (amount != 0) {
+                pinchRemainder -= amount;
+                sender.send('Z', point(ByteBuffer.allocate(6).putShort((short) amount), center.x, center.y).array());
+            }
         }
-        lastX = x;
-        lastY = y;
+        lastX = center.x;
+        lastY = center.y;
+        lastSpread = distance;
+        lastScrollAt = time;
+    }
+
+    private void recognize(MotionEvent event) {
+        PointF center = centroid(event);
+        float distance = spread(event, center);
+        float dx = center.x - startX, dy = center.y - startY;
+        int count = event.getPointerCount();
+        if (count == 2 && !pastSlop(center.x, center.y) && Math.abs(distance - startSpread) < slop
+                && event.getEventTime() - multiSince < 350) {
+            rightClick(center.x, center.y);
+            return;
+        }
+        int action = -1;
+        if (count == 3) {
+            if (Math.abs(dx) > 46 * density && Math.abs(dx) > Math.abs(dy) * 1.3f) action = dx < 0 ? 2 : 3;
+            else if (Math.abs(dy) > 46 * density && Math.abs(dy) > Math.abs(dx) * 1.3f) action = dy < 0 ? 0 : 1;
+        } else if (count == 4 && distance > startSpread + 20 * density && distance > startSpread * 1.23f) {
+            action = 4;
+        }
+        if (action >= 0) {
+            callbacks.systemGesture();
+            sender.send('g', point(ByteBuffer.allocate(5).put((byte) action), center.x, center.y).array());
+        }
+    }
+
+    private static PointF centroid(MotionEvent event) {
+        int count = event.getPointerCount();
+        float x = 0, y = 0;
+        for (int i = 0; i < count; i++) {
+            x += event.getX(i);
+            y += event.getY(i);
+        }
+        return new PointF(x / count, y / count);
+    }
+
+    private static float spread(MotionEvent event, PointF center) {
+        float total = 0;
+        for (int i = 0; i < event.getPointerCount(); i++) {
+            total += Math.hypot(event.getX(i) - center.x, event.getY(i) - center.y);
+        }
+        return total / event.getPointerCount();
     }
 
     private void finishGesture(boolean cancelled) {
+        removeCallbacks(hold);
         if (touch == Touch.DRAG) pointer(2, lastX, lastY, 0);
-        if (touch == Touch.SCROLL) scroll(0, 0, lastX, lastY, cancelled ? 8 : 4);
+        if (touch == Touch.SCROLL && phasedScroll) scroll(0, 0, lastX, lastY, cancelled ? 8 : 4);
         touch = Touch.IDLE;
     }
 
     private void pointer(int phase, float x, float y, int modifiers) {
+        if (!pointerModifiers) modifiers = 0;
         ByteBuffer data = ByteBuffer.allocate(phase == 0 && modifiers != 0 ? 6 : 5);
         data.put((byte) phase);
         point(data, x, y);
@@ -186,11 +299,8 @@ final class RemoteInputView extends SurfaceView {
     }
 
     private ByteBuffer point(ByteBuffer data, float x, float y) {
-        return data.putShort(normalize(x, getWidth())).putShort(normalize(y, getHeight()));
-    }
-
-    private static short normalize(float value, int size) {
-        return (short) Math.round(65535 * Math.max(0, Math.min(1, value / Math.max(1, size - 1))));
+        PointF source = viewport.sourcePoint(x, y);
+        return data.putShort(VideoViewport.wire(source.x)).putShort(VideoViewport.wire(source.y));
     }
 
     @Override public boolean onCheckIsTextEditor() { return ready; }
@@ -209,7 +319,7 @@ final class RemoteInputView extends SurfaceView {
             @Override public boolean commitText(CharSequence text, int cursor) {
                 if (!current()) return false;
                 composing = "";
-                sendText(text.toString(), 0);
+                sendText(text.toString(), latchedModifiers);
                 return true;
             }
 
@@ -220,7 +330,7 @@ final class RemoteInputView extends SurfaceView {
             }
 
             @Override public boolean finishComposingText() {
-                if (current() && !composing.isEmpty()) sendText(composing, 0);
+                if (current() && !composing.isEmpty()) sendText(composing, latchedModifiers);
                 composing = "";
                 return true;
             }
@@ -232,7 +342,7 @@ final class RemoteInputView extends SurfaceView {
                     composing = composing.substring(0, composing.offsetByCodePoints(composing.length(), -count));
                     before -= count;
                 }
-                for (int i = 0; i < Math.min(before, 64); i++) sendKey(51, 0);
+                for (int i = 0; i < Math.min(before, 64); i++) sendKey(51, latchedModifiers);
                 return true;
             }
 
@@ -249,7 +359,7 @@ final class RemoteInputView extends SurfaceView {
     }
 
     private boolean forwardKey(KeyEvent event) {
-        int mods = modifiers(event.getMetaState());
+        int mods = modifiers(event.getMetaState()) | latchedModifiers;
         int key = macKey(event.getKeyCode());
         if (key >= 0) {
             sendKey(key, mods);
@@ -287,6 +397,7 @@ final class RemoteInputView extends SurfaceView {
 
     private void sendKey(int code, int modifiers) {
         sender.send('k', new byte[]{(byte) code, (byte) modifiers});
+        callbacks.typed();
     }
 
     private void sendText(String text, int modifiers) {
@@ -300,5 +411,6 @@ final class RemoteInputView extends SurfaceView {
             sender.send('t', data.array());
             offset = end;
         }
+        if (!text.isEmpty()) callbacks.typed();
     }
 }

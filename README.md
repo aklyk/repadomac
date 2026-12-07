@@ -1,10 +1,13 @@
 <h1><img src="assets/repadomac/mac.png" alt="RePadoMac icon" width="64" align="absmiddle"> RePadoMac</h1>
 
-**Turn a jailbroken iOS 6 iPad into a second Mac display you can control by touch.**
+**Turn a jailbroken iOS 6 iPad or a Xiaomi Mi Pad 1 into a second Mac display you can control by touch.**
 
 RePadoMac uses hardware H.264 decoding on the iPad. Extend your Mac desktop
 onto the tablet, or use the same tablet to view and control the MacBook screen
 from across the room.
+
+The [Android setup guide](android/README.md) covers the Xiaomi Mi Pad 1.
+Choose the tablet in the same Mac app to use USB or encrypted Wi-Fi.
 
 - **Up to 60 FPS over USB.** Use a 1024×768 virtual display at the iPad mini's native resolution.
 - **Automatic Wi-Fi fallback.** Pair once over USB. Unplugging the cable switches

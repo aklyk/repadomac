@@ -55,21 +55,29 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     var frameSize: CGSize { queue.sync { source.size } }
 
     private var source: CaptureSource
-    private let maxVideoSize: CGSize
+    private var maxVideoSize: CGSize
+    private var captureScale: Double
     private let androidStream: AndroidStreamProfile?
+    private let androidMode: Bool
+    private var usesAndroid: Bool { androidMode || androidStream != nil }
+    private var androidUSBActive: Bool {
+        androidStream?.link.usesUSB ?? (androidMode && transportInUse == .usb)
+    }
     private let queue: DispatchQueue
     private let transport: H264Transport
     private let mouse: MouseInput
     private let keyboard = RemoteKeyboard()
     private let clipboard: RemoteClipboard
     private var capture: SCStream?
-    private var androidLastFullImage: CVImageBuffer?
+    private var androidLastImage: CVImageBuffer?
     private var androidIdleFrameCheck: DispatchWorkItem?
     private var androidLastScreenFrameAt = DispatchTime.now()
     private var androidIdleFramesRemaining = 0
-    private var androidUSBEncoderTime = CMTime.zero
+    private var androidEncoderTime = CMTime.zero
+    private var androidAudioTimestamps: [Int64: UInt32] = [:]
     private var androidUSBRateCanReset = true
     private var configuredFPS = 0
+    private var configuredSize = CGSize.zero
     private var configuredAudio = false
     private var audioOutputAttached = false
     private var configurationUpdate: SCStream?
@@ -144,11 +152,16 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     @MainActor
     init(display: SCDisplay, virtualDisplayID: CGDirectDisplayID?, scale: Double, fps: Int, wifiFPS: Int,
-         usbPreferred: Bool, touchEnabled: Bool, device: String?, androidStream: AndroidStreamProfile? = nil) {
-        let maximum = androidStream?.maxVideoSize ?? CGSize(width: 1024, height: 768)
+         usbPreferred: Bool, touchEnabled: Bool, device: String?, androidStream: AndroidStreamProfile? = nil,
+         androidMode: Bool = false, androidListenerPort: UInt16? = nil) {
+        let platformSize = androidMode ? (usbPreferred ? AndroidStreamProfile.usbSize : AndroidStreamProfile.wifiSize)
+            : CGSize(width: 1024, height: 768)
+        let maximum = androidStream?.maxVideoSize ?? platformSize
         maxVideoSize = maximum
+        captureScale = scale
         source = CaptureSource(display, scale: scale, maximum: maximum)
         self.androidStream = androidStream
+        self.androidMode = androidMode
         self.virtualDisplayID = virtualDisplayID
         targetFPS = fps
         self.wifiFPS = wifiFPS
@@ -158,7 +171,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         let queue = DispatchQueue(label: "ipadscreen.h264", qos: .userInteractive)
         self.queue = queue
         transport = H264Transport(queue: queue, usbPreferred: usbPreferred, device: device,
-                                  androidLink: androidStream?.link)
+                                  androidLink: androidStream?.link, androidMode: androidMode,
+                                  androidListenerPort: androidListenerPort)
         super.init()
         transport.onLink = { [weak self] in self?.linkChanged($0) }
         transport.onControl = { [weak self] in self?.control($0, $1) }
@@ -167,7 +181,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() async throws {
-        let wifi = androidStream?.link.usesUSB == false
+        let wifi = androidStream.map { !$0.link.usesUSB } ?? (androidMode && !Settings.shared.useUSB)
         let bitrate = targetBitrate(wifi: wifi)
         let (capture, size, fps) = try queue.sync {
             guard !stopped else { throw CancellationError() }
@@ -177,6 +191,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             let capture = makeCapture(for: source, fps: captureFPS)
             self.capture = capture
             configuredFPS = captureFPS
+            configuredSize = source.size
             return (capture, source.size, targetFPS)
         }
         do {
@@ -203,7 +218,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         let oldCapture = queue.sync {
             let oldCapture = capture
             capture = nil
-            androidLastFullImage = nil
+            androidLastImage = nil
             if let encoder { VTCompressionSessionInvalidate(encoder) }
             encoder = nil
             return oldCapture
@@ -231,7 +246,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Prepare capture before retiring the old source. Transport, pairing, and
     /// clipboard state belong to the host and stay live throughout the switch.
     func switchDisplay(_ display: SCDisplay, scale: Double, virtualDisplayID: CGDirectDisplayID?) async throws -> CGSize {
-        let next = CaptureSource(display, scale: scale, maximum: maxVideoSize)
+        let next = CaptureSource(display, scale: scale, maximum: queue.sync { maxVideoSize })
         let candidate: SCStream? = try queue.sync {
             guard !stopped, changingDisplay, pendingCapture == nil else {
                 throw H264HostError("A display switch is unavailable.")
@@ -264,7 +279,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
                 let previous = capture
                 capture = candidate
+                captureScale = scale
                 configuredFPS = pending.fps
+                configuredSize = next.size
                 configuredAudio = false
                 audioOutputAttached = false
                 configurationUpdate = nil
@@ -275,7 +292,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                 verifyRegionFrames = false
                 retriedRegionReset = false
                 source = next
-                androidLastFullImage = nil
+                androidLastImage = nil
                 if displayOptions.contains(where: { $0.id == display.displayID && !$0.isVirtual }) {
                     lastPhysicalDisplayID = display.displayID
                 }
@@ -415,9 +432,11 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !stopped, let capture, configurationUpdate == nil else { return }
         let audio = wantsAudio
         let fps = captureFPS
+        let size = source.size
         let region = requestedRegion
         let regionChanged = configuredRegion != region
-        guard configuredAudio != audio || configuredFPS != fps || regionChanged else { return }
+        let sizeChanged = configuredSize != size
+        guard configuredAudio != audio || configuredFPS != fps || sizeChanged || regionChanged else { return }
         if audio && !audioOutputAttached {
             do {
                 try capture.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
@@ -440,10 +459,15 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard let self, let capture, !self.stopped, self.capture === capture else { return }
                 self.configurationUpdate = nil
                 self.configuredFPS = fps
+                self.configuredSize = size
                 self.configuredAudio = audio
                 self.configuredRegion = region
                 if region == nil && error == nil { self.retriedRegionReset = false }
                 if let error {
+                    if sizeChanged {
+                        self.onCaptureStopped?(error)
+                        return
+                    }
                     if regionChanged {
                         Log.debug("H.264 region update failed: \(error.localizedDescription)")
                         if region != nil, self.requestedRegion == region {
@@ -484,6 +508,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func targetBitrate(wifi: Bool) -> Int {
         if let androidStream { return androidStream.bitrate }
+        if androidMode { return wifi ? Settings.shared.androidWiFiBitrateKbps * 1_000 : AndroidStreamProfile.usbBitrate }
         return (wifi ? Settings.shared.wifiBitrateKbps : Settings.shared.usbBitrateKbps) * 1_000
     }
 
@@ -513,7 +538,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         regionNeedsKeyframe = false
         if let encoder { VTCompressionSessionInvalidate(encoder) }
         encoder = replacement
-        androidUSBEncoderTime = .zero
+        androidEncoderTime = .zero
+        androidAudioTimestamps.removeAll(keepingCapacity: true)
         appliedBitrate = bitrate
         encoderUsesWiFi = wifi
     }
@@ -583,7 +609,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             let result = VTSessionSetProperty(session, key: key, value: value)
             guard result == noErr else { throw H264HostError("Encoder setting \(key): \(result)") }
         }
-        if wifi || androidStream != nil {
+        if wifi || usesAndroid {
             // The USB Android profile needs a peak limit after a long static scene.
             let peak = wifi ? bitrate + 1_400_000 : bitrate
             let limits = [peak / 8, 1]
@@ -607,14 +633,15 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         if stream === pendingCapture?.stream {
             pendingCapture?.firstPicture = sample
         } else if stream === capture, acceptRegionFrame(info) {
-            if encodedRegion == nil { rememberAndroidImage(image) }
+            if usesAndroid && (CVPixelBufferGetWidth(image) != source.width || CVPixelBufferGetHeight(image) != source.height) { return }
+            rememberAndroidImage(image)
             encode(image, at: sample.presentationTimeStamp)
         }
     }
 
     private func rememberAndroidImage(_ image: CVImageBuffer) {
-        guard androidStream != nil else { return }
-        androidLastFullImage = image
+        guard usesAndroid else { return }
+        androidLastImage = image
         androidLastScreenFrameAt = .now()
         androidIdleFramesRemaining = 3
         if clientReady && androidIdleFrameCheck == nil {
@@ -630,7 +657,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func flushAndroidIdleFrames() {
         androidIdleFrameCheck = nil
-        guard clientReady, !stopped, encodedRegion == nil, let image = androidLastFullImage,
+        guard clientReady, !stopped, encodedRegion == requestedRegion, let image = androidLastImage,
               androidIdleFramesRemaining > 0 else { return }
         let idleAt = androidLastScreenFrameAt + .milliseconds(45)
         if DispatchTime.now() < idleAt {
@@ -694,12 +721,16 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         inEncoder += 1
         let presentationTime: CMTime
         let duration: CMTime
-        if androidStream?.link.usesUSB == true && !wantsAudio {
-            // ScreenCaptureKit pauses on static content. Exclude that idle time
-            // from the encoder clock so it cannot build up a large bitrate budget.
+        if usesAndroid {
+            // Idle capture and Wi-Fi backpressure can leave seconds between
+            // pictures. Keep those gaps out of VideoToolbox's bitrate budget.
             duration = CMTime(value: 1, timescale: CMTimeScale(linkFPS))
-            presentationTime = androidUSBEncoderTime
-            androidUSBEncoderTime = androidUSBEncoderTime + duration
+            presentationTime = androidEncoderTime
+            androidEncoderTime = androidEncoderTime + duration
+            if wantsAudio, let audioTime = H264Audio.timestamp(timestamp) {
+                if androidAudioTimestamps.count >= 32 { androidAudioTimestamps.removeAll(keepingCapacity: true) }
+                androidAudioTimestamps[encoderTimeKey(presentationTime)] = audioTime
+            }
         } else {
             presentationTime = timestamp
             duration = .invalid
@@ -707,7 +738,16 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         let status = VTCompressionSessionEncodeFrame(encoder, imageBuffer: image,
             presentationTimeStamp: presentationTime, duration: duration, frameProperties: frameProperties,
             sourceFrameRefcon: UnsafeMutableRawPointer(bitPattern: generation), infoFlagsOut: nil)
-        if status != noErr { inEncoder -= 1; wantsKeyframe = true; Log.debug("Encode submission: \(status)") }
+        if status != noErr {
+            androidAudioTimestamps.removeValue(forKey: encoderTimeKey(presentationTime))
+            inEncoder -= 1
+            wantsKeyframe = true
+            Log.debug("Encode submission: \(status)")
+        }
+    }
+
+    private func encoderTimeKey(_ time: CMTime) -> Int64 {
+        CMTimeConvertScale(time, timescale: 1_000_000_000, method: .roundHalfAwayFromZero).value
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -744,7 +784,13 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             sentBytes += transport.send(0x48, header + avcc)     // H
         }
         guard lastConfig != nil else { wantsKeyframe = true; return }
-        let time = wantsAudio ? H264Audio.timestamp(sample.presentationTimeStamp) : nil
+        let time: UInt32?
+        if usesAndroid {
+            let capturedAt = androidAudioTimestamps.removeValue(forKey: encoderTimeKey(sample.presentationTimeStamp))
+            time = wantsAudio ? capturedAt : nil
+        } else {
+            time = wantsAudio ? H264Audio.timestamp(sample.presentationTimeStamp) : nil
+        }
         let size = CMBlockBufferGetDataLength(block)
         let headerSize = (time == nil ? 5 : 9) + (encodedRegion?.wire.count ?? 0)
         guard size > 0, size <= H264Wire.maxVideoBytes - headerSize else { wantsKeyframe = true; return }
@@ -776,7 +822,6 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         remoteControls = false
         extendedControls = false
         requestedRegion = nil
-        refreshCaptureConfiguration()
         displayControls = false
         displayListSubscribed = false
         publishedDisplayList = nil
@@ -791,6 +836,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         announceRemoteControls()
         wantsKeyframe = true
         inEncoder = 0
+        androidAudioTimestamps.removeAll(keepingCapacity: true)
         lastConfig = nil
         sentAt.removeAll(keepingCapacity: true)
         unacknowledged.removeAll(keepingCapacity: true)
@@ -801,14 +847,36 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         androidIdleFrameCheck?.cancel()
         androidIdleFrameCheck = nil
         if link != nil {
+            if androidMode && androidStream == nil { updateAndroidSize(wifi: link == .wifi) }
             updateEncoderRate()
             // ScreenCaptureKit can stay idle indefinitely on a static desktop.
-            if let image = androidLastFullImage, encodedRegion == nil {
+            if let image = androidLastImage, encodedRegion == nil {
                 rememberAndroidImage(image)
                 encode(image, at: CMClockGetTime(CMClockGetHostTimeClock()))
             }
         }
+        refreshCaptureConfiguration()
         onLink?(link)
+    }
+
+    private func updateAndroidSize(wifi: Bool) {
+        let maximum = wifi ? AndroidStreamProfile.wifiSize : AndroidStreamProfile.usbSize
+        let next = CaptureSource(source.display, scale: captureScale, maximum: maximum)
+        guard next.size != source.size else {
+            maxVideoSize = maximum
+            return
+        }
+        do {
+            let rate = targetBitrate(wifi: wifi)
+            let replacement = try makeEncoder(for: next, fps: linkFPS, bitrate: rate, wifi: wifi)
+            source = next
+            maxVideoSize = maximum
+            androidLastImage = nil
+            replaceEncoder(replacement, bitrate: rate, wifi: wifi)
+            Log.info("Android video \(next.width)×\(next.height) over \(wifi ? "Wi-Fi" : "USB")")
+        } catch {
+            onError?("Could not change the Android video resolution. \(error.localizedDescription)")
+        }
     }
 
     private func control(_ type: UInt8, _ data: Data) {
@@ -829,7 +897,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                   drawn.isFinite, decode.isFinite else { return }
             drawnFPS = drawn
             decodeMS = decode
-            Log.debug("iPad \(stats)")
+            Log.debug("\(usesAndroid ? "Android" : "iPad") \(stats)")
         case 0x54, 0x52, RemoteControlRecord.scroll, 0x5a:
             if touchEnabled && !inputBlocked {
                 if type == 0x52 || (type == 0x54 && data.first == 0) { invalidateFocusCheck() }
@@ -1006,7 +1074,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             } else {
                 let percentage = Int(value & 0x7f)
                 guard percentage <= 100 else { return }
-                onBatteryStatus?(IPadBatteryStatus(percentage: percentage, onExternalPower: value & 0x80 != 0))
+                let powered = value & 0x80 != 0
+                onBatteryStatus?(IPadBatteryStatus(percentage: percentage, onExternalPower: powered))
+                Log.debug("\(usesAndroid ? "Android" : "iPad") battery \(percentage)% · \(powered ? "external power" : "battery power")")
             }
             return
         }
@@ -1133,11 +1203,12 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         publishDisplayState()
         heartbeats += 1
         transport.tick(sendHeartbeat: heartbeats.isMultiple(of: 2))
-        if clientReady, let androidStream, androidStream.link.usesUSB {
+        if clientReady, androidUSBActive {
+            let bitrate = targetBitrate(wifi: false)
             let bits = sentBytes * 8
-            if bits < androidStream.bitrate / 10 {
+            if bits < bitrate / 10 {
                 androidUSBRateCanReset = true
-            } else if androidUSBRateCanReset, encoded >= 8, bits > androidStream.bitrate * 3 / 2 {
+            } else if androidUSBRateCanReset, encoded >= 8, bits > bitrate * 3 / 2 {
                 // Some hardware encoders still exceed their peak limit when motion resumes.
                 androidUSBRateCanReset = false
                 updateEncoderBitrate(force: true)

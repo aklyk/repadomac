@@ -52,7 +52,28 @@ final class AppState: ObservableObject {
         didSet { Settings.shared.useUSB = useUSB; onConnectionModeChanged?() }
     }
     @Published var codec: ScreenCodec {
-        didSet { if oldValue != codec { Settings.shared.codec = codec; onCodecChanged?() } }
+        didSet {
+            guard oldValue != codec else { return }
+            Settings.shared.codec = codec
+            refreshConnectionPreference()
+            onCodecChanged?()
+        }
+    }
+    @Published var androidMode = Settings.shared.androidMode {
+        didSet {
+            guard oldValue != androidMode else { return }
+            Settings.shared.androidMode = androidMode
+            refreshConnectionPreference()
+            onTabletChanged?()
+        }
+    }
+    var tabletName: String { androidMode ? "Android" : "iPad" }
+    @Published var androidWiFiBitrateKbps = Settings.shared.androidWiFiBitrateKbps {
+        didSet {
+            guard oldValue != androidWiFiBitrateKbps else { return }
+            Settings.shared.androidWiFiBitrateKbps = androidWiFiBitrateKbps
+            onBitrateChanged?()
+        }
     }
     @Published var wifiFPS: Int {
         didSet { Settings.shared.wifiFPS = wifiFPS; onSettingsChanged?() }
@@ -125,11 +146,17 @@ final class AppState: ObservableObject {
     var onStartStop: ((Bool) -> Void)?
     var onRegenerateCode: (() -> Void)?
     var onCodecChanged: (() -> Void)?
+    var onTabletChanged: (() -> Void)?
     var onBitrateChanged: (() -> Void)?
     var onTouchChanged: (() -> Void)?
     var onSystemAudioChanged: ((Bool) -> Void)?
     var onClipboardSyncChanged: (() -> Void)?
     var onForgetWiFi: (() -> Void)?
+
+    private func refreshConnectionPreference() {
+        let preference = Settings.shared.useUSB
+        if useUSB != preference { useUSB = preference }
+    }
 
     init() {
         let s = Settings.shared

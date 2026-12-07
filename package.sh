@@ -96,7 +96,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Find paired iPads and stream the selected display over Wi-Fi.</string>
+    <string>Connect to paired tablets and stream the selected display over Wi-Fi.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_ips-h264._tcp</string>

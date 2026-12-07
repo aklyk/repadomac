@@ -27,7 +27,7 @@ struct MenuBarPanel: View {
     private var batteryControl: some View {
         Toggle(isOn: $state.showIPadBatteryPercentage) {
             HStack {
-                Text("Show iPad Battery Percentage")
+                Text("Show \(state.tabletName) Battery Percentage")
                 Spacer()
                 if let percentage = state.iPadBattery?.percentage {
                     Text("\(percentage)%")
@@ -61,8 +61,8 @@ struct MenuBarPanel: View {
             CodecPicker(state: state)
             DisplayPicker(state: state)
             if state.codec == .h264 {
-                FrameRatePicker("USB FPS limit", limit: $state.targetFPS)
-                FrameRatePicker("Wi-Fi FPS limit", limit: $state.wifiFPS)
+                FrameRatePicker(state.androidMode ? "FPS limit" : "USB FPS limit", limit: $state.targetFPS)
+                if !state.androidMode { FrameRatePicker("Wi-Fi FPS limit", limit: $state.wifiFPS) }
                 DisclosureGroup("H.264 bitrate") { H264BitrateControls(state: state) }
                     .font(.system(size: 11))
                 TouchControl(state: state)
@@ -188,8 +188,8 @@ struct MainWindow: View {
                 Divider()
 
                 if state.codec == .h264 {
-                    FrameRatePicker("USB FPS limit", limit: $state.targetFPS)
-                    FrameRatePicker("Wi-Fi FPS limit", limit: $state.wifiFPS)
+                    FrameRatePicker(state.androidMode ? "FPS limit" : "USB FPS limit", limit: $state.targetFPS)
+                    if !state.androidMode { FrameRatePicker("Wi-Fi FPS limit", limit: $state.wifiFPS) }
                     H264BitrateControls(state: state)
                     TouchControl(state: state)
                 } else {
@@ -231,7 +231,7 @@ struct AlertBanner: View {
         }
         if state.codec == .h264 && state.touchEnabled && !state.accessibilityAllowed {
             warning {
-                Text("macOS is blocking touch input from iPad")
+                Text("macOS is blocking touch input from \(state.tabletName)")
                     .font(.system(size: 12, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
                 Text("If RePadoMac is already listed in Accessibility, select it and click **−** to remove the old entry. Then click **+**, add RePadoMac from Applications, and turn access on.")
@@ -289,7 +289,7 @@ struct StatusBadge: View {
         // "Stopped": this is where the user learns why it isn't running.
         if !state.statusText.isEmpty && !state.isRunning { return state.statusText }
         if !state.isRunning { return "Stopped" }
-        if state.clientCount == 0 { return "Waiting for iPad" }
+        if state.clientCount == 0 { return "Waiting for \(state.tabletName)" }
         // USB selected but running over Wi-Fi: say so, rather than showing
         // a label that contradicts the picker.
         if state.useUSB && state.connection == .wifi { return "Wi-Fi · no USB cable" }
@@ -307,6 +307,11 @@ struct LinkSetupView: View {
             PairingCodeView(state: state, compact: compact)
         } else {
             VStack(alignment: .leading, spacing: 6) {
+                Picker("Tablet", selection: $state.androidMode) {
+                    Text("iPad").tag(false)
+                    Text("Android").tag(true)
+                }
+                .controlSize(.small)
                 if state.h264Paired {
                     HStack {
                         Label("Wi-Fi paired", systemImage: "lock")
@@ -317,16 +322,17 @@ struct LinkSetupView: View {
                             .controlSize(.small)
                     }
                 } else {
-                    Text("Connect USB once to pair the iPad for Wi-Fi.")
+                    Text(state.androidMode ? "Enable USB debugging on Android and connect USB to pair for Wi-Fi."
+                                           : "Connect USB once to pair the iPad for Wi-Fi.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
             }
-            .alert("Forget paired iPads?", isPresented: $confirming) {
+            .alert("Forget paired \(state.tabletName) devices?", isPresented: $confirming) {
                 Button("Forget", role: .destructive) { state.onForgetWiFi?() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Connect the iPad over USB to pair it again.")
+                Text("Connect the tablet over USB to pair it again.")
             }
         }
     }
@@ -351,7 +357,7 @@ struct TouchControl: View {
     @ObservedObject var state: AppState
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Toggle("Control Mac from iPad", isOn: $state.touchEnabled)
+            Toggle("Control Mac from \(state.tabletName)", isOn: $state.touchEnabled)
                 .font(.system(size: 11))
             Toggle("Sync text clipboard", isOn: $state.clipboardSyncEnabled)
                 .font(.system(size: 11))
@@ -416,8 +422,8 @@ struct ConnectionPicker: View {
             .labelsHidden()
 
             Text(state.useUSB
-                 ? "Uses the cable when attached, Wi-Fi otherwise. Also changes the iPad app."
-                 : "Wi-Fi only. Also changes the iPad app.")
+                 ? "Uses USB when attached and Wi-Fi otherwise. Updates the tablet."
+                 : "Wi-Fi only. Updates the tablet.")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
         }
@@ -516,8 +522,15 @@ struct H264BitrateControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            bitrate("USB bitrate", $state.usbBitrateKbps, presets: Settings.usbBitratePresets)
-            bitrate("Wi-Fi bitrate", $state.wifiBitrateKbps, presets: Settings.wifiBitratePresets)
+            if state.androidMode {
+                LabeledContent("USB bitrate", value: "30 Mbps")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                bitrate("Wi-Fi bitrate", $state.androidWiFiBitrateKbps, presets: Settings.androidWiFiBitratePresets)
+            } else {
+                bitrate("USB bitrate", $state.usbBitrateKbps, presets: Settings.usbBitratePresets)
+                bitrate("Wi-Fi bitrate", $state.wifiBitrateKbps, presets: Settings.wifiBitratePresets)
+            }
         }
     }
 
@@ -580,7 +593,7 @@ struct ScaleSlider: View {
                     .font(.system(size: 11, design: .monospaced))
             }
             Slider(value: $state.scale, in: 0.25...1.0, step: 0.05)
-            Text("Lowering it cuts decode work on the iPad; it affects frame rate the most.")
+            Text("Lowering it reduces the decoding work on \(state.androidMode ? "Android" : "the iPad").")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
         }

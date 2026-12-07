@@ -3,6 +3,9 @@ import Foundation
 import Network
 
 struct AndroidStreamProfile {
+    static let usbSize = CGSize(width: 2048, height: 1536)
+    static let wifiSize = CGSize(width: 1600, height: 1200)
+    static let usbBitrate = 30_000_000
     enum Link {
         case usb(UInt16)
         case wifi
@@ -50,6 +53,9 @@ final class H264Transport {
     private let queue: DispatchQueue
     private let device: String?
     private let androidLink: AndroidStreamProfile.Link?
+    private let androidMode: Bool
+    private let wifiPort: UInt16
+    private var androidCable: AndroidCable?
     private var listener: NWListener?
     private var proxy: Process?
     private var peers: [ObjectIdentifier: Peer] = [:]
@@ -62,11 +68,14 @@ final class H264Transport {
     var onModeRequest: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
 
-    init(queue: DispatchQueue, usbPreferred: Bool, device: String?, androidLink: AndroidStreamProfile.Link? = nil) {
+    init(queue: DispatchQueue, usbPreferred: Bool, device: String?, androidLink: AndroidStreamProfile.Link? = nil,
+         androidMode: Bool = false, androidListenerPort: UInt16? = nil) {
         self.queue = queue
         self.usbPreferred = usbPreferred
         self.device = device
         self.androidLink = androidLink
+        self.androidMode = androidMode
+        wifiPort = androidListenerPort ?? (androidLink == nil ? H264Wire.wifiPort : AndroidStreamProfile.Link.wifiPort)
     }
 
     func start() throws {
@@ -79,8 +88,7 @@ final class H264Transport {
         if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ip.version = .v4 }
         if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options { tcp.noDelay = true }
 
-        let port = androidLink == nil ? H264Wire.wifiPort : AndroidStreamProfile.Link.wifiPort
-        let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
+        let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: wifiPort)!)
         if androidLink == nil { listener.service = NWListener.Service(type: H264Wire.service) }
         listener.stateUpdateHandler = { [weak self] state in
             if case let .failed(error) = state { self?.onError?("Wi-Fi listener: \(error.localizedDescription)") }
@@ -95,6 +103,7 @@ final class H264Transport {
         stopped = true
         listener?.cancel()
         listener = nil
+        stopAndroidCable()
         if let proxy, proxy.isRunning { proxy.terminate() }
         proxy = nil
         for peer in Array(peers.values) { close(peer) }
@@ -111,6 +120,7 @@ final class H264Transport {
             queue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
                 guard let self, !self.usbPreferred else { return }
                 for peer in Array(self.peers.values) where peer.usb { self.close(peer) }
+                self.stopAndroidCable()
                 if let proxy = self.proxy, proxy.isRunning { proxy.terminate() }
                 self.proxy = nil
             }
@@ -145,7 +155,21 @@ final class H264Transport {
     private func maintainUSB() {
         guard usbPreferred, !stopped else { return }
         if case .wifi = androidLink { return }
-        if androidLink == nil, proxy?.isRunning != true {
+        guard !peers.values.contains(where: { $0.usb }) else { return }
+        if case let .usb(port) = androidLink {
+            connectUSB(on: port)
+            return
+        }
+        if androidMode {
+            if androidCable == nil { androidCable = AndroidCable(callbackQueue: queue) }
+            androidCable?.refresh { [weak self] port in
+                guard let self, self.usbPreferred, !self.stopped,
+                      !self.peers.values.contains(where: { $0.usb }) else { return }
+                self.connectUSB(on: port)
+            }
+            return
+        }
+        if proxy?.isRunning != true {
             guard let path = findExecutable("iproxy") else { return }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: path)
@@ -155,12 +179,18 @@ final class H264Transport {
             process.standardError = FileHandle.nullDevice
             do { try process.run(); proxy = process } catch { onError?("USB tunnel: \(error.localizedDescription)"); return }
         }
-        guard !peers.values.contains(where: { $0.usb }) else { return }
+        connectUSB(on: H264Wire.usbPort)
+    }
+
+    private func stopAndroidCable() {
+        androidCable?.stop()
+        androidCable = nil
+    }
+
+    private func connectUSB(on port: UInt16) {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let parameters = NWParameters(tls: nil, tcp: tcp)
-        let port: UInt16
-        if case let .usb(forwardedPort) = androidLink { port = forwardedPort } else { port = H264Wire.usbPort }
         let link = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!, using: parameters)
         add(link, usb: true)
     }
@@ -214,8 +244,10 @@ final class H264Transport {
             peer.remoteControls = true
         }
         if kind == 0x4d, data.count == 1, let mode = data.first, mode <= 1 {
-            setUSBPreferred(mode == 0)
-            onModeRequest?(mode == 0)
+            let preferred = mode == 0
+            if (androidMode || androidLink != nil) && usbPreferred == preferred { sendMode() }
+            else { setUSBPreferred(preferred) }
+            onModeRequest?(preferred)
         } else {
             onControl?(kind, data)
         }
@@ -227,8 +259,10 @@ final class H264Transport {
                   parts[0] == "2", H264Wire.isHex(parts[1], size: 32) else { close(peer); return }
             let id = parts[1]
             let key = Settings.shared.h264Key(for: id) ?? PairingCrypto.randomHex(bytes: 32)
-            Settings.shared.storeH264Key(key, for: id)
-            let address = localIPAddress() ?? "-"
+            let android = androidMode || androidLink != nil
+            Settings.shared.storeH264Key(key, for: id, android: android)
+            var address = localIPAddress() ?? "-"
+            if android, address != "-", wifiPort != H264Wire.wifiPort { address += ":\(wifiPort)" }
             _ = sendRaw(H264Wire.packet(0x4a, Data("\(key) \(address)".utf8)), to: peer)
             activate(peer)
             return
@@ -237,6 +271,7 @@ final class H264Transport {
         if type == 0x51 && peer.expectedProof == nil,
            let parts = H264Wire.fields(body, count: 3), parts[0] == "2",
            H264Wire.isHex(parts[1], size: 32), H264Wire.isHex(parts[2], size: 32),
+           androidLink != nil || Settings.shared.h264DeviceIsAndroid(parts[1]) == androidMode,
            let stored = Settings.shared.h264Key(for: parts[1]), let key = PairingCrypto.data(fromHex: stored) {
             let clientNonce = parts[2]
             let serverNonce = PairingCrypto.randomHex(bytes: 16)

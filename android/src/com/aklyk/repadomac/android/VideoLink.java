@@ -19,7 +19,6 @@ import javax.crypto.spec.SecretKeySpec;
 
 final class VideoLink {
     static final int MAX_RECORD = 1_000_005;
-    static final int WIFI_PORT = 19780;
     static final byte[] EMPTY = new byte[0];
     private static final int IV_BYTES = 16;
     private static final int TAG_BYTES = 32;
