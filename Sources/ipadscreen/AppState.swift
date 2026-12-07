@@ -133,6 +133,7 @@ final class AppState: ObservableObject {
     var onSettingsChanged: (() -> Void)?
     var onScaleChanged: (() -> Void)?
     var onDisplayChanged: ((UInt32) -> Void)?
+    var onDisplayModeChanged: ((UInt32) -> Void)?
     var onConnectionModeChanged: (() -> Void)?
     var onStartStop: ((Bool) -> Void)?
     var onRegenerateCode: (() -> Void)?

@@ -95,6 +95,12 @@ final class Engine {
         for tablet in tablets.values { publishRemoteDisplayList(active, to: tablet.host) }
     }
 
+    func refreshDisplayMode(_ id: CGDirectDisplayID) async {
+        await refreshDisplayList()
+        for tablet in tablets.values { tablet.host.refreshDisplayMode(id) }
+        if server != nil && selectedDisplay?.id == id { requestRecovery("display mode changed") }
+    }
+
     private func publishDisplayList(_ displays: [SCDisplay]) {
         state?.availableDisplays = displays.map { d in
             AppState.DisplayInfo(

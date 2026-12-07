@@ -437,6 +437,11 @@ struct ConnectionPicker: View {
 
 struct DisplayPicker: View {
     @ObservedObject var state: AppState
+    @State private var showsTextSizeHelp = false
+
+    private var selectedDisplay: AppState.DisplayInfo? {
+        state.availableDisplays.first { $0.id == state.selectedDisplayID }
+    }
 
     private var setupGuide: URL {
         Bundle.main.url(forResource: "Extend-your-desktop", withExtension: "pdf")
@@ -456,6 +461,14 @@ struct DisplayPicker: View {
             }
             .labelsHidden()
             .disabled(state.codec == .h264 && state.isRunning && state.tablets.isEmpty)
+
+            Button("Text and window size…") { showsTextSizeHelp = true }
+                .buttonStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .popover(isPresented: $showsTextSizeHelp) {
+                    DisplaySizeHelp(display: selectedDisplay, onModeChanged: { state.onDisplayModeChanged?($0) })
+                }
 
             if !state.availableDisplays.contains(where: \.isVirtual) {
                 Button("Add a virtual display…") {

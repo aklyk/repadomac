@@ -13,6 +13,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private struct CaptureSource {
         let display: SCDisplay
         let filter: SCContentFilter
+        let desktopSize: CGSize
         let width: Int
         let height: Int
 
@@ -21,6 +22,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             self.display = display
             let filter = SCContentFilter(display: display, excludingWindows: [])
             self.filter = filter
+            desktopSize = CGSize(width: display.width, height: display.height)
             // A HiDPI virtual screen can have enough backing pixels to fill
             // the tablet even when its logical size is smaller.
             let backingScale = isVirtualDisplay(display) ? max(1, Double(filter.pointPixelScale)) : 1
@@ -116,6 +118,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastPhysicalDisplayID: UInt32 = 0
     private var publishedDisplayList: RemoteDisplayList?
     private var changingDisplay = false
+    private var displayModeRefresh: CGDirectDisplayID?
     private let usesTabletDisplay: Bool
     private var waitingForTabletDisplay = false
     private var displayRequestID: UInt = 0
@@ -256,7 +259,9 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                 throw H264HostError("A display switch is unavailable.")
             }
             self.virtualDisplayID = virtualDisplayID
-            if source.display.displayID == display.displayID, source.size == next.size {
+            if source.display.displayID == display.displayID, source.size == next.size,
+               source.desktopSize == next.desktopSize,
+               source.filter.pointPixelScale == next.filter.pointPixelScale {
                 finishDisplaySelection(display.displayID)
                 publishDisplayState(force: true)
                 primePicture()
@@ -391,6 +396,22 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func selectDisplayFromMac(_ id: CGDirectDisplayID) {
         queue.async { [weak self] in self?.requestDisplay(.id(id)) }
+    }
+
+    func refreshDisplayMode(_ id: CGDirectDisplayID) {
+        queue.async { [weak self] in
+            guard let self, self.source.display.displayID == id else { return }
+            self.displayModeRefresh = id
+            self.refreshDisplayModeIfReady()
+        }
+    }
+
+    private func refreshDisplayModeIfReady() {
+        guard let id = displayModeRefresh, !changingDisplay, displayToPresent == 0 else { return }
+        displayModeRefresh = nil
+        if source.display.displayID == id && !waitingForTabletDisplay {
+            requestDisplay(.id(id), remember: false)
+        }
     }
 
     func selectBitrate(_ rate: Int, link: AppState.Connection) {
@@ -937,6 +958,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
                   H264Wire.number(data) == displayToPresent {
             displayToPresent = 0
             publishDisplayState(force: true)
+            refreshDisplayModeIfReady()
             Log.debug("iPad displayed the selected source")
         } else if displayControls, data.count == 1 {
             switch data.first {
@@ -1252,6 +1274,7 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         publishDisplayState()
         restoreTabletDisplay()
+        refreshDisplayModeIfReady()
         if clientReady, androidUSBActive {
             let bitrate = targetBitrate(wifi: false)
             let bits = sentBytes * 8

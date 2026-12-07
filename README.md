@@ -110,6 +110,10 @@ For the Mi Pad, use 2048×1536 if you want to fill the panel over USB.
 At 100% resolution scale, HiDPI virtual screens use their available pixels
 up to the tablet's stream limit.
 
+Open **Text and window size…** under **Display source** for an illustrated
+comparison of larger text and more desktop space. When BetterDisplay offers
+compatible modes for the selected virtual screen, click a preview to apply it.
+
 ### Resume after sleep or lock
 
 Streaming resumes when the Mac is awake and unlocked and the selected
