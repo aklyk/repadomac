@@ -443,7 +443,7 @@ final class StreamViewer implements Closeable {
         private final LongSparseArray<Long> regionChanges = new LongSparseArray<>();
         private volatile boolean stopped;
         private long submitted, decoded, rendered, skipped, bytes, decodeDelayUs, renderDelayUs;
-        private boolean presented;
+        private boolean formatAnnounced;
         private long intervalStartNs = System.nanoTime();
         private long lastPts;
         private int pendingDisplayRevision;
@@ -476,27 +476,31 @@ final class StreamViewer implements Closeable {
                                                                   MediaCodec.BufferInfo info) {
                         if (stopped) return;
                         boolean picture = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0;
+                        long now = System.nanoTime();
                         if (picture) {
                             decoded++;
-                            decodeDelayUs += Math.max(0, System.nanoTime() / 1_000L - info.presentationTimeUs);
+                            decodeDelayUs += Math.max(0, now / 1_000L - info.presentationTimeUs);
                         }
                         int clockIndex = captureTimestamps.indexOfKey(info.presentationTimeUs);
                         Integer capturedAt = clockIndex < 0 ? null : captureTimestamps.valueAt(clockIndex);
                         if (clockIndex >= 0) captureTimestamps.removeAt(clockIndex);
                         StreamAudio playback = audio;
+                        long due = 0;
                         if (picture && playback != null && capturedAt != null) {
-                            long due = playback.videoTime(capturedAt);
-                            long now = System.nanoTime();
-                            if (due > now && due - now < 150_000_000L) {
-                                current.releaseOutputBuffer(index, due);
-                                return;
-                            }
+                            due = playback.videoTime(capturedAt);
                             if (due != 0 && now - due > 220_000_000L) {
                                 picture = false;
                                 skipped++;
                             }
                         }
-                        current.releaseOutputBuffer(index, picture);
+                        if (picture && !formatAnnounced) {
+                            // The opaque waiting screen can suppress the
+                            // surface's first rendered-frame callback.
+                            formatAnnounced = true;
+                            listener.format(format.width, format.height, wifi);
+                        }
+                        if (picture && due > now && due - now < 150_000_000L) current.releaseOutputBuffer(index, due);
+                        else current.releaseOutputBuffer(index, picture);
                     }
 
                     @Override public void onError(MediaCodec current, MediaCodec.CodecException failure) {
@@ -510,10 +514,6 @@ final class StreamViewer implements Closeable {
                 codec.configure(video, surface, null, 0);
                 codec.setOnFrameRenderedListener((current, pts, timeNs) -> {
                     if (stopped) return;
-                    if (!presented) {
-                        presented = true;
-                        listener.format(format.width, format.height, wifi);
-                    }
                     rendered++;
                     renderDelayUs += Math.max(0, timeNs / 1_000L - pts);
                     long region = presentedRegion;
@@ -601,7 +601,7 @@ final class StreamViewer implements Closeable {
                 format.width, format.height, elapsed, submitted, decoded, rendered, fps, bytes * 8 / elapsed / 1e6, delay));
             listener.stats(format.width, format.height, fps, wifi);
             double decodeDelay = decoded > 0 ? decodeDelayUs / (double) decoded / 1_000 : 0;
-            if (presented) {
+            if (formatAnnounced) {
                 String metrics = String.format(Locale.US, "rx %.1f decode %.1f draw %.1f skip %d errors 0 decode_ms %.1f vsync 0 draw_ms %.1f",
                     submitted / elapsed, decoded / elapsed, fps, skipped, decodeDelay, delay);
                 sendControl('S', metrics.getBytes(StandardCharsets.US_ASCII));

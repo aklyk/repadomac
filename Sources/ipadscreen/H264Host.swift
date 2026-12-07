@@ -644,7 +644,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
         guard usesAndroid else { return }
         androidLastImage = image
         androidLastScreenFrameAt = .now()
-        androidIdleFramesRemaining = 3
+        // A fresh format needs to fill both the decoder and its display queue.
+        androidIdleFramesRemaining = lastConfig == nil || regionNeedsKeyframe ? 8 : 3
         if clientReady && androidIdleFrameCheck == nil {
             checkAndroidIdleFrames(at: androidLastScreenFrameAt + .milliseconds(45))
         }
