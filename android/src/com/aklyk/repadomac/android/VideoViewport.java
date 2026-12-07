@@ -7,6 +7,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PointF;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
@@ -25,6 +26,7 @@ final class VideoViewport extends FrameLayout {
     private final RectF zoom = new RectF(0, 0, 1, 1);
     private final RectF encoded = new RectF(0, 0, 1, 1);
     private final RectF viewport = new RectF();
+    private final Rect snapshotSource = new Rect();
     private final Paint snapshotPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private int frameWidth = 4;
     private int frameHeight = 3;
@@ -35,7 +37,12 @@ final class VideoViewport extends FrameLayout {
     private int snapshotRevision;
     private boolean holdSnapshot;
     private boolean streamVisible;
-    private final Runnable finishReset = this::clearSnapshot;
+    private Runnable deferredSharpZoom;
+    private final Runnable finishReset = () -> {
+        Runnable deferred = deferredSharpZoom;
+        clearSnapshot();
+        if (deferred != null && isZoomed()) rememberFullPicture(deferred);
+    };
 
     VideoViewport(Context context) {
         super(context);
@@ -54,7 +61,10 @@ final class VideoViewport extends FrameLayout {
                 canvas.drawColor(Color.BLACK);
                 canvas.restore();
                 if (holdSnapshot && fullPicture != null) {
-                    canvas.drawBitmap(fullPicture, null, viewport, snapshotPaint);
+                    int width = fullPicture.getWidth(), height = fullPicture.getHeight();
+                    snapshotSource.set(Math.round(zoom.left * width), Math.round(zoom.top * height),
+                        Math.round(zoom.right * width), Math.round(zoom.bottom * height));
+                    canvas.drawBitmap(fullPicture, snapshotSource, viewport, snapshotPaint);
                 }
             }
         };
@@ -81,24 +91,24 @@ final class VideoViewport extends FrameLayout {
         if (encoded.equals(region)) return;
         encoded.set(region);
         updateTransform();
-        if (!isCropped() && holdSnapshot) {
+        if (holdSnapshot || !isCropped() && deferredSharpZoom != null) {
             removeCallbacks(finishReset);
-            postDelayed(finishReset, 150);
+            postDelayed(finishReset, isCropped() ? 1_500 : 150);
         }
     }
 
     void setZoom(RectF region) {
         if (region == null) {
             boolean wasZoomed = isZoomed();
+            deferredSharpZoom = null;
             zoom.set(0, 0, 1, 1);
-            if (wasZoomed && fullPicture != null && isCropped()) {
+            if (wasZoomed && fullPicture != null) {
                 holdSnapshot = true;
                 removeCallbacks(finishReset);
-                postDelayed(finishReset, 1_500);
+                // A cropped picture can still arrive after sending the reset.
+                postDelayed(finishReset, isCropped() ? 1_500 : 350);
             } else if (wasZoomed) clearSnapshot();
         } else {
-            holdSnapshot = false;
-            removeCallbacks(finishReset);
             zoom.set(region);
         }
         updateTransform();
@@ -108,7 +118,11 @@ final class VideoViewport extends FrameLayout {
     private boolean isCropped() { return encoded.width() < 1 || encoded.height() < 1; }
 
     void rememberFullPicture(Runnable ready) {
-        if (isCropped() || frameWidth < 64 || frameHeight < 64 || !holder().getSurface().isValid()) return;
+        if (isCropped() || holdSnapshot) {
+            deferredSharpZoom = ready;
+            return;
+        }
+        if (frameWidth < 64 || frameHeight < 64 || !holder().getSurface().isValid()) return;
         int revision = ++snapshotRevision;
         Bitmap picture = Bitmap.createBitmap(frameWidth, frameHeight, Bitmap.Config.ARGB_8888);
         try {
@@ -129,6 +143,7 @@ final class VideoViewport extends FrameLayout {
     void clearSnapshot() {
         snapshotRevision++;
         removeCallbacks(finishReset);
+        deferredSharpZoom = null;
         holdSnapshot = false;
         if (fullPicture == null) return;
         fullPicture = null;
