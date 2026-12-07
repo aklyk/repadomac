@@ -438,6 +438,17 @@ struct ConnectionPicker: View {
 struct DisplayPicker: View {
     @ObservedObject var state: AppState
     @State private var showsTextSizeHelp = false
+    @State private var removal: RemovalRequest?
+
+    private struct RemovalRequest {
+        let display: AppState.DisplayInfo
+        let identity: H264DisplayPreference
+    }
+
+    private var removableDisplays: [AppState.DisplayInfo] {
+        guard BetterDisplayIntegration.executable != nil else { return [] }
+        return state.availableDisplays.filter { $0.isVirtual && BetterDisplayIntegration.canManageVirtualDisplay($0.id) }
+    }
 
     private var selectedDisplay: AppState.DisplayInfo? {
         state.availableDisplays.first { $0.id == state.selectedDisplayID }
@@ -466,6 +477,7 @@ struct DisplayPicker: View {
                 .buttonStyle(.plain)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+                .disabled(state.removingVirtualDisplay)
                 .popover(isPresented: $showsTextSizeHelp) {
                     DisplaySizeHelp(display: selectedDisplay, onModeChanged: { state.onDisplayModeChanged?($0) })
                 }
@@ -473,15 +485,39 @@ struct DisplayPicker: View {
             if state.creatingVirtualDisplay {
                 ProgressView("Creating virtual display…")
                     .controlSize(.small)
+            } else if state.removingVirtualDisplay {
+                ProgressView("Removing virtual display…")
+                    .controlSize(.small)
             } else {
-                Button("Add a virtual display…") {
-                    if BetterDisplayIntegration.executable == nil {
-                        NSWorkspace.shared.open(setupGuide)
-                    } else {
-                        state.onAddVirtualDisplay?()
+                HStack(spacing: 8) {
+                    Button("Add a virtual display…") {
+                        if BetterDisplayIntegration.executable == nil {
+                            NSWorkspace.shared.open(setupGuide)
+                        } else {
+                            state.onAddVirtualDisplay?()
+                        }
+                    }
+                    .controlSize(.small)
+
+                    let displays = removableDisplays
+                    if !displays.isEmpty {
+                        Picker("Remove a virtual display", selection: Binding(
+                            get: { CGDirectDisplayID(0) },
+                            set: { id in
+                                guard let display = displays.first(where: { $0.id == id }) else { return }
+                                removal = RemovalRequest(display: display, identity: H264DisplayPreference(id: id))
+                            }
+                        )) {
+                            Text("Remove…").tag(CGDirectDisplayID(0))
+                            ForEach(displays) { display in
+                                Text(display.label).tag(display.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 92)
                     }
                 }
-                .controlSize(.small)
             }
 
             if state.virtualDisplayCreationFailed {
@@ -490,7 +526,22 @@ struct DisplayPicker: View {
                     .foregroundStyle(.secondary)
                 Link("Open setup guide", destination: setupGuide)
                     .font(.caption)
+            } else if let warning = state.virtualDisplayRemovalWarning {
+                Text(warning)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
+        }
+        .alert("Remove virtual display?", isPresented: Binding(
+            get: { removal != nil },
+            set: { if !$0 { removal = nil } }
+        ), presenting: removal) { request in
+            Button("Remove Display", role: .destructive) {
+                state.onRemoveVirtualDisplay?(request.display.id, request.identity)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { request in
+            Text("Remove “\(request.display.name)” from BetterDisplay? Tablets using this display will return to the main Mac screen.")
         }
     }
 }

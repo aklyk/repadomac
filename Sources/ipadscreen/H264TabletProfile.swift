@@ -26,7 +26,7 @@ enum H264BitrateRecord {
     }
 }
 
-struct H264DisplayPreference: Equatable {
+struct H264DisplayPreference: Equatable, Sendable {
     let identifier: String
 
     init(id: CGDirectDisplayID) {

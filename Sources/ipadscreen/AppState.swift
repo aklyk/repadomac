@@ -106,6 +106,8 @@ final class AppState: ObservableObject {
     @Published var selectedDisplayID: UInt32 = 0
     @Published var creatingVirtualDisplay = false
     @Published var virtualDisplayCreationFailed = false
+    @Published var removingVirtualDisplay = false
+    @Published var virtualDisplayRemovalWarning: String?
 
     func chooseDisplay(_ id: UInt32) {
         guard selectedDisplayID != id || waitingForTabletDisplay else { return }
@@ -137,6 +139,7 @@ final class AppState: ObservableObject {
     var onDisplayChanged: ((UInt32) -> Void)?
     var onDisplayModeChanged: ((UInt32) -> Void)?
     var onAddVirtualDisplay: (() -> Void)?
+    var onRemoveVirtualDisplay: ((UInt32, H264DisplayPreference) -> Void)?
     var onConnectionModeChanged: (() -> Void)?
     var onStartStop: ((Bool) -> Void)?
     var onRegenerateCode: (() -> Void)?

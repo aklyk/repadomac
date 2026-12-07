@@ -117,6 +117,10 @@ Open **Text and window size…** under **Display source** to compare larger
 text, a balanced layout and more room for windows. Click a preview to apply
 that mode when it is available for the selected BetterDisplay virtual screen.
 
+To delete a connected BetterDisplay virtual screen, open **Remove…** beside
+**Add a virtual display…**, choose the screen by name and confirm. Tablets
+using that screen return to the main Mac display.
+
 | Add a virtual display | Choose the size of text and windows |
 | --- | --- |
 | <img src="assets/repadomac/screenshots/repadomac-add-display.png" width="520" alt="The RePadoMac window showing a newly created virtual display and the Add a virtual display button"> | <img src="assets/repadomac/screenshots/repadomac-text-size.png" width="520" alt="Three clickable previews for larger text, a balanced layout and more room for windows"> |

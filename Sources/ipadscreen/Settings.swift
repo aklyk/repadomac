@@ -295,6 +295,21 @@ final class Settings {
         }
     }
 
+    func clearDisplayPreferences(_ display: H264DisplayPreference, id: UInt32, mainDisplayID: UInt32) {
+        write {
+            for key in [Key.h264TabletDisplays, Key.h264PhysicalDisplays] {
+                let entries = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+                defaults.set(entries.filter { $0.value != display.identifier }, forKey: key)
+            }
+            if defaults.string(forKey: Key.lastPhysicalDisplay) == display.identifier {
+                defaults.removeObject(forKey: Key.lastPhysicalDisplay)
+            }
+            if defaults.integer(forKey: Key.displayID) == Int(id) {
+                defaults.set(Int(mainDisplayID), forKey: Key.displayID)
+            }
+        }
+    }
+
     func h264PhysicalDisplay(for id: String) -> H264DisplayPreference? {
         read {
             let entries = defaults.dictionary(forKey: Key.h264PhysicalDisplays) as? [String: String]

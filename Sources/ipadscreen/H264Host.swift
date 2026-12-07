@@ -280,7 +280,8 @@ final class H264Host: NSObject, SCStreamOutput, SCStreamDelegate {
             try await candidate.startCapture()
             try await waitForPicture(from: candidate)
             previous = try queue.sync {
-                guard !stopped, request == displayRequestID, let pending = pendingCapture, pending.stream === candidate else {
+                guard !stopped, request == displayRequestID, CGDisplayIsActive(display.displayID) != 0,
+                      let pending = pendingCapture, pending.stream === candidate else {
                     throw H264HostError("The display switch ended with the stream.")
                 }
                 if let error = pending.error { throw error }

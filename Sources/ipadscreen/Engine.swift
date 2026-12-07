@@ -102,11 +102,13 @@ final class Engine {
     }
 
     func addVirtualDisplay() async {
-        guard let state, !state.creatingVirtualDisplay, let executable = BetterDisplayIntegration.executable
+        guard let state, !state.creatingVirtualDisplay, !state.removingVirtualDisplay,
+              let executable = BetterDisplayIntegration.executable
         else { return }
         let tabletID = state.selectedTabletID
         state.creatingVirtualDisplay = true
         state.virtualDisplayCreationFailed = false
+        state.virtualDisplayRemovalWarning = nil
         defer { state.creatingVirtualDisplay = false }
 
         guard let id = await Task.detached(operation: {
@@ -124,6 +126,36 @@ final class Engine {
                 Settings.shared.storeH264Display(H264DisplayPreference(id: id), for: tabletID)
             }
         }
+    }
+
+    func removeVirtualDisplay(_ id: CGDirectDisplayID, matching display: H264DisplayPreference) async {
+        guard let state, !state.creatingVirtualDisplay, !state.removingVirtualDisplay,
+              let executable = BetterDisplayIntegration.executable
+        else { return }
+        state.removingVirtualDisplay = true
+        state.virtualDisplayRemovalWarning = nil
+        state.virtualDisplayCreationFailed = false
+        defer { state.removingVirtualDisplay = false }
+
+        let result = await Task.detached(operation: {
+            BetterDisplayIntegration.removeDisplay(id, matching: display, using: executable)
+        }).value
+        if result == .failed {
+            state.virtualDisplayRemovalWarning = "BetterDisplay could not remove this virtual display."
+            return
+        }
+        if result == .removedWithModeChanges {
+            state.virtualDisplayRemovalWarning = "Display removed. BetterDisplay could not restore the size of all other virtual displays."
+        }
+
+        let mainDisplayID = CGMainDisplayID()
+        Settings.shared.clearDisplayPreferences(display, id: id, mainDisplayID: mainDisplayID)
+        if selectedDisplay?.id == id {
+            selectedDisplay = SelectedDisplay(mainDisplayID)
+            if server != nil { requestRecovery("virtual display removed") }
+        }
+        if state.selectedDisplayID == id { state.selectedDisplayID = mainDisplayID }
+        await refreshDisplayList()
     }
 
     private func publishDisplayList(_ displays: [SCDisplay]) {

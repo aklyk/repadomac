@@ -63,7 +63,7 @@ struct DisplaySizeHelp: View {
         .frame(width: 486)
         .padding(16)
         .task(id: display?.id) {
-            guard betterDisplay != nil, let id = display?.id, CGDisplayVendorNumber(id) == 0x0896 else {
+            guard betterDisplay != nil, let id = display?.id, BetterDisplayIntegration.canManageVirtualDisplay(id) else {
                 choices = []
                 currentMode = nil
                 return
@@ -124,7 +124,7 @@ struct DisplaySizeHelp: View {
     }
 }
 
-private struct DisplaySizeMode: Equatable, Sendable {
+struct DisplaySizeMode: Equatable, Sendable {
     let width: Int
     let height: Int
     let hiDPI: Bool
@@ -167,7 +167,7 @@ private struct DisplaySizeMode: Equatable, Sendable {
     }
 
     func apply(to id: CGDirectDisplayID, using executable: URL) -> Bool {
-        guard CGDisplayIsActive(id) != 0, CGDisplayVendorNumber(id) == 0x0896 else { return false }
+        guard BetterDisplayIntegration.canManageVirtualDisplay(id) else { return false }
         var arguments = ["set", "-displayID=\(id)", "-resolution=\(width)x\(height)", "-hiDPI=\(hiDPI ? "on" : "off")"]
         if refreshRate > 0 { arguments.append("-refreshRate=\(refreshRate)") }
         guard BetterDisplayIntegration.run(arguments, using: executable) != nil else { return false }
